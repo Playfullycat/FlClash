@@ -212,27 +212,44 @@ final class _UppAndroidDaemon {
     return _instance!;
   }
 
-  Future<({int port, String tokenHex})> ensureRunning() {
+  Future<({int port, String tokenHex})> ensureRunning({
+    List<String> apkPaths = const [],
+    List<String> pluginPaths = const [],
+    String? tempDir,
+  }) {
     final port = _port;
     final token = _tokenHex;
     if (_process != null && port != null && token != null) {
       return Future.value((port: port, tokenHex: token));
     }
-    return _starting ??= _start().whenComplete(() => _starting = null);
+    return _starting ??= _start(
+      apkPaths: apkPaths,
+      pluginPaths: pluginPaths,
+      tempDir: tempDir,
+    ).whenComplete(() => _starting = null);
   }
 
-  Future<({int port, String tokenHex})> _start() async {
+  Future<({int port, String tokenHex})> _start({
+    List<String> apkPaths = const [],
+    List<String> pluginPaths = const [],
+    String? tempDir,
+  }) async {
     final tokenHex = _generateTokenHex();
     final proc = await Process.start(
       bridgePath,
       ['--android-daemon', '$pid'],
-      environment: {'UPP_PLUGINS_DIR': p.dirname(bridgePath)},
+      environment: {
+        'UPP_PLUGINS_DIR': p.dirname(bridgePath),
+        if (pluginPaths.isNotEmpty) 'UPP_PLUGIN_BINS': pluginPaths.join(':'),
+        if (apkPaths.isNotEmpty) 'UPP_ANDROID_APK_PATHS': apkPaths.join(':'),
+        if (tempDir != null && tempDir.isNotEmpty) 'TMPDIR': tempDir,
+      },
     );
     unawaited(
       proc.stderr.transform(utf8.decoder).forEach((chunk) {
         final text = chunk.trim();
         if (text.isNotEmpty) {
-          commonPrint.log('UPP Android daemon: $text', logLevel: LogLevel.debug);
+          commonPrint.log('UPP Android daemon: $text', logLevel: LogLevel.warning);
         }
       }),
     );
@@ -297,7 +314,7 @@ final class _UppAndroidDaemon {
 /// into [FfiFrameChannel], with automatic direct-FFI fallback if the daemon is unavailable.
 final class UppAndroidFrameChannel implements SessionFrameChannel {
   final FfiFrameChannel _inner;
-  final String _bridgePath;
+  final String? _bridgePathOverride;
   final StreamController<Uint8List> _frames =
       StreamController<Uint8List>.broadcast();
   final StreamController<ChannelEvent> _events =
@@ -314,9 +331,9 @@ final class UppAndroidFrameChannel implements SessionFrameChannel {
 
   UppAndroidFrameChannel({
     required FfiFrameChannel inner,
-    required String bridgePath,
+    String? bridgePath,
   }) : _inner = inner,
-       _bridgePath = bridgePath;
+       _bridgePathOverride = bridgePath;
 
   @override
   Stream<Uint8List> get frames => _frames.stream;
@@ -331,13 +348,53 @@ final class UppAndroidFrameChannel implements SessionFrameChannel {
   void connect() {
     if (_activeGeneration != null) return;
     final serial = ++_connectSerial;
-    _inner.connect();
     unawaited(_connectBridge(serial));
+  }
+
+  void _attachDirectFallback(int serial, [Object? reason]) {
+    if (reason != null) {
+      commonPrint.log(
+        'UPP Android bridge unavailable, falling back to direct FfiFrameChannel: $reason',
+        logLevel: LogLevel.warning,
+      );
+    }
+    if (_inner.generation == null) {
+      _inner.connect();
+    }
+    _fallbackDirect = true;
+    _innerFrameSub = _inner.frames.listen((frame) {
+      if (serial == _connectSerial && !_frames.isClosed) {
+        _frames.add(frame);
+      }
+    });
+    _innerEventSub = _inner.events.listen((event) {
+      if (serial == _connectSerial && event is ChannelDisconnected) {
+        disconnect(event.error);
+      }
+    });
+    _activeGeneration = ++_generation;
+    if (!_events.isClosed) {
+      _events.add(ChannelConnected(_activeGeneration!));
+    }
   }
 
   Future<void> _connectBridge(int serial) async {
     try {
-      final info = await _UppAndroidDaemon.forPath(_bridgePath).ensureRunning();
+      final layout = await UppPluginScanner.ensureAndroidLayout();
+      if (serial != _connectSerial) return;
+      final bridgePath =
+          _bridgePathOverride ??
+          layout?.bridgePath ??
+          UppPluginScanner.resolveAndroidBridgeBinaryPath();
+      if (bridgePath == null) {
+        _attachDirectFallback(serial);
+        return;
+      }
+      final info = await _UppAndroidDaemon.forPath(bridgePath).ensureRunning(
+        apkPaths: layout?.apkPaths ?? const [],
+        pluginPaths: layout?.pluginPaths ?? const [],
+        tempDir: layout?.tempDir,
+      );
       if (serial != _connectSerial) return;
       final host = await _dialDaemonRole(
         port: info.port,
@@ -357,6 +414,9 @@ final class UppAndroidFrameChannel implements SessionFrameChannel {
         host.destroy();
         orig.destroy();
         return;
+      }
+      if (_inner.generation == null) {
+        _inner.connect();
       }
       _hostSock = host;
       _origSock = orig;
@@ -402,25 +462,7 @@ final class UppAndroidFrameChannel implements SessionFrameChannel {
       }
     } catch (error) {
       if (serial != _connectSerial) return;
-      commonPrint.log(
-        'UPP Android bridge unavailable, falling back to direct FfiFrameChannel: $error',
-        logLevel: LogLevel.warning,
-      );
-      _fallbackDirect = true;
-      _innerFrameSub = _inner.frames.listen((frame) {
-        if (serial == _connectSerial && !_frames.isClosed) {
-          _frames.add(frame);
-        }
-      });
-      _innerEventSub = _inner.events.listen((event) {
-        if (serial == _connectSerial && event is ChannelDisconnected) {
-          disconnect(event.error);
-        }
-      });
-      _activeGeneration = ++_generation;
-      if (!_events.isClosed) {
-        _events.add(ChannelConnected(_activeGeneration!));
-      }
+      _attachDirectFallback(serial, error);
     }
   }
 
@@ -481,15 +523,11 @@ final class UppAndroidFrameChannel implements SessionFrameChannel {
   }
 }
 
-/// Creates an Android [SessionFrameChannel], automatically wrapping [FfiFrameChannel]
-/// with [UppAndroidFrameChannel] when `libupp_flclash_bridge.so` is bundled in the APK.
+/// Creates an Android [SessionFrameChannel], always routing through [UppAndroidFrameChannel]
+/// so async layout discovery runs before deciding whether to launch `libupp_flclash_bridge.so`.
 SessionFrameChannel createAndroidSessionChannel({
   void Function(int session)? onSession,
 }) {
   final inner = FfiFrameChannel(onSession: onSession);
-  final bridgePath = UppPluginScanner.resolveAndroidBridgeBinaryPath();
-  if (bridgePath == null) {
-    return inner;
-  }
-  return UppAndroidFrameChannel(inner: inner, bridgePath: bridgePath);
+  return UppAndroidFrameChannel(inner: inner);
 }

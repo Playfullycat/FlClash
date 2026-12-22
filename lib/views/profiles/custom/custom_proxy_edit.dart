@@ -789,19 +789,20 @@ class _EditCustomProxyViewState extends ConsumerState<EditCustomProxyView> {
                           : proxy.type,
                       onPressed: _handleSelectType,
                     ),
-                    if (system.isDesktop)
-                      FormRow(
-                        title: '管理 / 导入 UPP 自定义协议插件',
-                        titleStyle: TextStyle(color: context.colorScheme.primary),
-                        onPressed: () {
-                          unawaited(
-                            BaseNavigator.push<void>(
-                              context,
-                              const UppPluginsView(),
-                            ),
-                          );
-                        },
-                      ),
+                    FormRow(
+                      title: system.isAndroid
+                          ? '查看已内置 UPP 自定义协议插件'
+                          : '管理 / 导入 UPP 自定义协议插件',
+                      titleStyle: TextStyle(color: context.colorScheme.primary),
+                      onPressed: () {
+                        unawaited(
+                          BaseNavigator.push<void>(
+                            context,
+                            const UppPluginsView(),
+                          ),
+                        );
+                      },
+                    ),
                     if (!easyTier) ...[
                       _buildTextItem(
                         title: appLocalizations.server,

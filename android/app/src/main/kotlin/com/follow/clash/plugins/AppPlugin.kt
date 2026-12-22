@@ -39,6 +39,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.zip.ZipFile
 
 class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware {
 
@@ -159,6 +160,61 @@ class AppPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, ActivityAware 
             "getDeviceInfo" -> result.success(
                 mapOf("sdkInt" to Build.VERSION.SDK_INT, "isTelevision" to isTelevision),
             )
+
+            "getAndroidUppLayout" -> reply(result) {
+                val appInfo = GlobalState.application.applicationInfo
+                val nativeLibDir = appInfo.nativeLibraryDir.orEmpty()
+                val apkPaths = buildList {
+                    appInfo.sourceDir?.takeIf { it.isNotBlank() }?.let(::add)
+                    appInfo.splitSourceDirs?.forEach { split ->
+                        if (split.isNotBlank()) add(split)
+                    }
+                }.distinct()
+                val pluginNames = linkedSetOf("libupp_morph_client.so")
+                for (apkPath in apkPaths) {
+                    runCatching {
+                        ZipFile(apkPath).use { zip ->
+                            val entries = zip.entries()
+                            while (entries.hasMoreElements()) {
+                                val name = entries.nextElement().name
+                                if (!name.startsWith("lib/")) continue
+                                val parts = name.split('/')
+                                if (parts.size != 3) continue
+                                val base = parts[2]
+                                if (base.startsWith("libupp_") &&
+                                    base.endsWith(".so") &&
+                                    base != "libupp_flclash_bridge.so"
+                                ) {
+                                    pluginNames.add(base)
+                                }
+                            }
+                        }
+                    }
+                }
+                val pluginPaths = if (nativeLibDir.isNotBlank()) {
+                    pluginNames
+                        .map { File(nativeLibDir, it) }
+                        .filter { it.isFile }
+                        .map { it.path }
+                        .sorted()
+                } else {
+                    emptyList()
+                }
+                val bridgePath = if (nativeLibDir.isNotBlank()) {
+                    File(nativeLibDir, "libupp_flclash_bridge.so")
+                        .takeIf { it.isFile }
+                        ?.path
+                } else {
+                    null
+                }
+                mapOf(
+                    "nativeLibDir" to nativeLibDir,
+                    "apkPaths" to apkPaths,
+                    "bridgePath" to bridgePath,
+                    "pluginPaths" to pluginPaths,
+                    "tempDir" to GlobalState.application.cacheDir.path,
+                )
+            }
 
             "getDeviceNames" -> reply(result) {
                 listOfNotNull(

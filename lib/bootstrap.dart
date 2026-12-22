@@ -86,6 +86,13 @@ class Bootstrap {
     int version,
     DynamicColorSeeds dynamicColor,
   ) async {
+    if (system.isAndroid) {
+      UppPluginScanner.androidLayoutProvider = () async =>
+          app?.getAndroidUppLayout();
+    }
+    try {
+      await UppPluginScanner.discoverAll();
+    } catch (_) {}
     await _claimDataDirectory();
     globalState.packageInfo = await PackageInfo.fromPlatform();
     final storedConfig = await preferences.getConfigMap();

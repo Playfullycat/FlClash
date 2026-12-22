@@ -171,12 +171,13 @@ class _UppPluginsViewState extends ConsumerState<UppPluginsView> {
             label: '新建节点',
             onPressed: () => _handleCreateNode(plugin),
           ),
-          TonalButton(
-            size: TonalButtonSize.compact,
-            glyph: AppGlyphs.delete,
-            label: '移除',
-            onPressed: _busy ? null : () => _handleRemovePlugin(plugin),
-          ),
+          if (!system.isAndroid)
+            TonalButton(
+              size: TonalButtonSize.compact,
+              glyph: AppGlyphs.delete,
+              label: '移除',
+              onPressed: _busy ? null : () => _handleRemovePlugin(plugin),
+            ),
         ],
       ),
       onTap: () => _handleCreateNode(plugin),
@@ -203,28 +204,38 @@ class _UppPluginsViewState extends ConsumerState<UppPluginsView> {
           generateSection(
             title: '插件管理',
             items: [
-              ListItem(
-                leading: const GlyphIcon(AppGlyphs.importFile),
-                title: const Text('导入自定义协议插件 (.exe)'),
-                subtitle: const Text(
-                  '选择实现 UPP v1 (--manifest / --upp-stdio) 的协议客户端，自动校验并热加载',
+              if (system.isAndroid)
+                const ListItem(
+                  leading: GlyphIcon(AppGlyphs.info),
+                  title: Text('APK 内置协议插件 (SELinux W^X 安全沙箱)'),
+                  subtitle: Text(
+                    'Android 10+ 仅允许执行 APK jniLibs 内置的 libupp_*.so 原生插件，已随安装包自动集成并热加载',
+                  ),
+                )
+              else ...[
+                ListItem(
+                  leading: const GlyphIcon(AppGlyphs.importFile),
+                  title: const Text('导入自定义协议插件'),
+                  subtitle: const Text(
+                    '选择实现 UPP v1 (--manifest / --upp-stdio) 的协议客户端，自动校验并热加载',
+                  ),
+                  onTap: _busy ? null : _handleImportPlugin,
                 ),
-                onTap: _busy ? null : _handleImportPlugin,
-              ),
-              ListItem(
-                leading: const GlyphIcon(AppGlyphs.openExternal),
-                title: const Text('打开 plugins 插件目录'),
-                subtitle: Text(
-                  UppPluginScanner.pluginsDirPath,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                ListItem(
+                  leading: const GlyphIcon(AppGlyphs.openExternal),
+                  title: const Text('打开 plugins 插件目录'),
+                  subtitle: Text(
+                    UppPluginScanner.pluginsDirPath,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  onTap: _handleOpenPluginsDir,
                 ),
-                onTap: _handleOpenPluginsDir,
-              ),
+              ],
               ListItem(
                 leading: const GlyphIcon(AppGlyphs.copy),
                 title: const Text('复制 AI 协议生成提示词 (UPP v1)'),
-                subtitle: const Text('粘贴给任意 AI 一键生成可直接拖入使用的私有协议插件'),
+                subtitle: const Text('粘贴给任意 AI 一键生成可直接集成的私有协议插件'),
                 onTap: _handleCopyAiPrompt,
               ),
             ],
@@ -234,11 +245,13 @@ class _UppPluginsViewState extends ConsumerState<UppPluginsView> {
             last: true,
             items: plugins.isEmpty
                 ? [
-                    const ListItem(
-                      leading: GlyphIcon(AppGlyphs.info),
-                      title: Text('尚未发现 UPP 协议插件'),
+                    ListItem(
+                      leading: const GlyphIcon(AppGlyphs.info),
+                      title: const Text('尚未发现 UPP 协议插件'),
                       subtitle: Text(
-                        '点击上方「导入自定义协议插件」，或将插件二进制放入 plugins 目录后点击刷新。',
+                        system.isAndroid
+                            ? '当前安装包未检测到内置 libupp_*.so 协议插件，请确认已安装带 UPP 的 APK 并点击右上角刷新。'
+                            : '点击上方「导入自定义协议插件」，或将插件二进制放入 plugins 目录后点击刷新。',
                       ),
                     ),
                   ]

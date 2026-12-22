@@ -68,7 +68,7 @@ class _ToolViewState extends ConsumerState<ToolsView> {
     return generateSection(
       title: context.appLocalizations.coreGroup,
       items: [
-        if (system.isDesktop) const _UppPluginsItem(),
+        const _UppPluginsItem(),
         const _NetworkItem(),
         const _DnsItem(),
         if (system.isAndroid) const _AccessItem(),
@@ -293,7 +293,7 @@ class _UppPluginsItem extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final plugins = ref.watch(uppPluginsProvider).value ?? const <UppPluginInfo>[];
     final summary = plugins.isEmpty
-        ? '点击导入自定义协议插件 (.exe)'
+        ? (system.isAndroid ? '查看 APK 内置 UPP 协议插件并新建节点' : '点击导入自定义协议插件')
         : '已加载 ${plugins.length} 个: ${plugins.map((p) => p.manifest.displayName).join(', ')}';
     return ListItem.open(
       leading: const GlyphIcon(AppGlyphs.code),

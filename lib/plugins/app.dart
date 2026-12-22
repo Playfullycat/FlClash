@@ -82,6 +82,18 @@ class App extends AppIconSource {
     );
   }
 
+  /// Resolves Android `nativeLibraryDir`, APK paths, bridge binary, and bundled UPP plugins
+  /// without requiring `readdir` on SELinux-restricted `apk_data_file:dir`.
+  Future<AndroidUppLayout?> getAndroidUppLayout() async {
+    final info = await methodChannel.invokeMapMethod<String, Object?>(
+      'getAndroidUppLayout',
+    );
+    if (info == null) {
+      return null;
+    }
+    return AndroidUppLayout.fromMap(info);
+  }
+
   /// The name the user gave the device, when there is one, then its model.
   Future<List<String>> getDeviceNames() async {
     try {

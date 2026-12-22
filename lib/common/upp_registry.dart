@@ -203,30 +203,143 @@ abstract final class UppSchemeCache {
   }
 }
 
+/// Android native library & APK metadata resolved from `ApplicationInfo` / `ZipFile`.
+@immutable
+class AndroidUppLayout {
+  final String nativeLibDir;
+  final List<String> apkPaths;
+  final String? bridgePath;
+  final List<String> pluginPaths;
+  final String? tempDir;
+
+  const AndroidUppLayout({
+    required this.nativeLibDir,
+    this.apkPaths = const [],
+    this.bridgePath,
+    this.pluginPaths = const [],
+    this.tempDir,
+  });
+
+  factory AndroidUppLayout.fromMap(Map<Object?, Object?> map) {
+    final nativeLibDir = (map['nativeLibDir'] as String? ?? '').trim();
+    final apkPaths = [
+      for (final item in (map['apkPaths'] as List? ?? const []))
+        if (item is String && item.trim().isNotEmpty) item.trim(),
+    ];
+    final rawBridge = (map['bridgePath'] as String?)?.trim();
+    final bridgePath = (rawBridge != null && rawBridge.isNotEmpty)
+        ? rawBridge
+        : null;
+    final pluginPaths = [
+      for (final item in (map['pluginPaths'] as List? ?? const []))
+        if (item is String && item.trim().isNotEmpty) item.trim(),
+    ];
+    final rawTemp = (map['tempDir'] as String?)?.trim();
+    final tempDir = (rawTemp != null && rawTemp.isNotEmpty) ? rawTemp : null;
+    return AndroidUppLayout(
+      nativeLibDir: nativeLibDir,
+      apkPaths: List.unmodifiable(apkPaths),
+      bridgePath: bridgePath,
+      pluginPaths: List.unmodifiable(pluginPaths),
+      tempDir: tempDir,
+    );
+  }
+}
+
 /// Discovers, validates, installs, and removes UPP v1 protocol plugin binaries.
 abstract final class UppPluginScanner {
   static String? _cachedAndroidNativeLibDir;
+  static AndroidUppLayout? _cachedAndroidLayout;
+  static Future<AndroidUppLayout?>? _pendingAndroidLayout;
 
-  /// Resolves the Android app's extracted `nativeLibraryDir` by scanning `/proc/self/maps`.
+  /// Platform hook supplied on Android to resolve `nativeLibraryDir` and bundled plugins via Java.
+  static Future<AndroidUppLayout?> Function()? androidLayoutProvider;
+
+  @visibleForTesting
+  static Future<UppPluginInfo> Function(String executablePath)? pluginProber;
+
+  @visibleForTesting
+  static void resetAndroidCacheForTest() {
+    _cachedAndroidNativeLibDir = null;
+    _cachedAndroidLayout = null;
+    _pendingAndroidLayout = null;
+    androidLayoutProvider = null;
+    pluginProber = null;
+  }
+
+  /// Lazily queries [androidLayoutProvider] and caches the non-null layout.
+  static Future<AndroidUppLayout?> ensureAndroidLayout() async {
+    final cached = _cachedAndroidLayout;
+    if (cached != null) {
+      return cached;
+    }
+    final provider = androidLayoutProvider;
+    if (provider == null) {
+      return null;
+    }
+    final inflight = _pendingAndroidLayout ??= () async {
+      try {
+        final resolved = await provider();
+        if (resolved != null) {
+          _cachedAndroidLayout = resolved;
+          if (resolved.nativeLibDir.isNotEmpty) {
+            _cachedAndroidNativeLibDir = resolved.nativeLibDir;
+          }
+        }
+        return resolved;
+      } catch (error) {
+        commonPrint.log(
+          'Failed to query Android UPP layout: $error',
+          logLevel: LogLevel.warning,
+        );
+        return null;
+      } finally {
+        _pendingAndroidLayout = null;
+      }
+    }();
+    return inflight;
+  }
+
+  /// Extracts `nativeLibraryDir` from `/proc/self/maps` text, skipping `.apk!` mmap entries.
+  static String? parseAndroidNativeLibDirFromMaps(String mapsText) {
+    for (final line in mapsText.split('\n')) {
+      final slashIdx = line.indexOf('/');
+      if (slashIdx < 0) continue;
+      var mapped = line.substring(slashIdx).trim();
+      if (mapped.endsWith(' (deleted)')) {
+        mapped = mapped.substring(0, mapped.length - ' (deleted)'.length).trim();
+      }
+      if (mapped.contains('.apk!')) {
+        continue;
+      }
+      if (mapped.endsWith('/libconcord.so') ||
+          mapped.endsWith('/libflutter.so') ||
+          mapped.endsWith('/libapp.so')) {
+        return p.dirname(mapped);
+      }
+    }
+    return null;
+  }
+
+  /// Resolves the Android app's extracted `nativeLibraryDir`.
   static String? resolveAndroidNativeLibDir() {
     if (!system.isAndroid) {
       return null;
+    }
+    if (_cachedAndroidLayout case final layout?
+        when layout.nativeLibDir.isNotEmpty) {
+      return layout.nativeLibDir;
     }
     if (_cachedAndroidNativeLibDir != null) {
       return _cachedAndroidNativeLibDir;
     }
     try {
-      final lines = File('/proc/self/maps').readAsLinesSync();
-      for (final line in lines) {
-        final slashIdx = line.indexOf('/');
-        if (slashIdx < 0) continue;
-        final mapped = line.substring(slashIdx).trim();
-        if (mapped.endsWith('/libconcord.so') ||
-            mapped.endsWith('/libflutter.so') ||
-            mapped.endsWith('/libapp.so')) {
-          _cachedAndroidNativeLibDir = p.dirname(mapped);
-          return _cachedAndroidNativeLibDir;
-        }
+      final parsed = parseAndroidNativeLibDirFromMaps(
+        File('/proc/self/maps').readAsStringSync(),
+      );
+      if (parsed != null) {
+        _cachedAndroidNativeLibDir = parsed;
+        return parsed;
       }
     } catch (_) {
       // Fall through to executableDirPath fallback if /proc/self/maps is unreadable.
@@ -255,30 +368,69 @@ abstract final class UppPluginScanner {
     if (!system.isAndroid) {
       return null;
     }
+    final cachedBridge = _cachedAndroidLayout?.bridgePath;
+    if (cachedBridge != null && File(cachedBridge).existsSync()) {
+      return cachedBridge;
+    }
     final candidate = p.join(pluginsDirPath, 'libupp_flclash_bridge.so');
     return File(candidate).existsSync() ? candidate : null;
   }
 
   static Future<List<UppPluginInfo>> discoverAll({String? directoryPath}) async {
-    final dirPath = directoryPath ?? pluginsDirPath;
+    final candidatesByPath = <String, File>{};
+    final useAndroidLayout =
+        directoryPath == null && (system.isAndroid || androidLayoutProvider != null);
+    String dirPath;
+
+    if (useAndroidLayout) {
+      final layout = await ensureAndroidLayout();
+      dirPath = (layout != null && layout.nativeLibDir.isNotEmpty)
+          ? layout.nativeLibDir
+          : pluginsDirPath;
+      for (final path in layout?.pluginPaths ?? const <String>[]) {
+        final file = File(path);
+        if (await file.exists()) {
+          candidatesByPath[file.path] = file;
+        }
+      }
+      final baseline = File(p.join(dirPath, 'libupp_morph_client.so'));
+      if (await baseline.exists()) {
+        candidatesByPath[baseline.path] = baseline;
+      }
+    } else {
+      dirPath = directoryPath ?? pluginsDirPath;
+    }
+
     final dir = Directory(dirPath);
-    if (!await dir.exists()) {
+    if (await dir.exists()) {
+      try {
+        await for (final entity in dir.list(followLinks: false)) {
+          if (entity is File && _isCandidateExecutable(entity.path)) {
+            candidatesByPath[entity.path] = entity;
+          }
+        }
+      } on FileSystemException catch (error) {
+        // On Android 10+ SELinux denies opendir/readdir on apk_data_file:dir; direct stat entries remain usable.
+        commonPrint.log(
+          'Directory listing skipped for $dirPath: $error',
+          logLevel: LogLevel.debug,
+        );
+      }
+    }
+
+    if (candidatesByPath.isEmpty) {
       UppSchemeCache.replaceAll(const []);
       return const [];
     }
 
-    final candidates = <File>[];
-    await for (final entity in dir.list(followLinks: false)) {
-      if (entity is File && _isCandidateExecutable(entity.path)) {
-        candidates.add(entity);
-      }
-    }
-    candidates.sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
+    final candidates = candidatesByPath.values.toList()
+      ..sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
+    final probe = pluginProber ?? probeBinary;
 
     final discovered = <UppPluginInfo>[];
     for (final file in candidates) {
       try {
-        discovered.add(await probeBinary(file.path));
+        discovered.add(await probe(file.path));
       } catch (error) {
         commonPrint.log(
           'Skipping non-UPP executable ${file.path}: $error',

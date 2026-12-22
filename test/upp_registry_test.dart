@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -46,6 +47,7 @@ void main() {
 
   tearDown(() {
     UppSchemeCache.replaceAll(const []);
+    UppPluginScanner.resetAndroidCacheForTest();
   });
 
   test('parses valid UPP v1 manifest and populates defaults', () {
@@ -130,6 +132,44 @@ void main() {
       UppPluginScanner.isAndroidUppPluginFileName('libflutter.so'),
       isFalse,
     );
+  });
+
+  test('parseAndroidNativeLibDirFromMaps skips .apk! mmap entries', () {
+    const maps = '''
+7000-8000 r-xp 00010000 fd:01 11 /data/app/~~abc==/com.follow.clash.dev-def==/base.apk!/lib/arm64-v8a/libflutter.so
+8000-9000 r-xp 00000000 fd:01 22 /data/app/~~abc==/com.follow.clash.dev-def==/lib/arm64/libconcord.so
+''';
+    expect(
+      UppPluginScanner.parseAndroidNativeLibDirFromMaps(maps),
+      '/data/app/~~abc==/com.follow.clash.dev-def==/lib/arm64',
+    );
+  });
+
+  test('discoverAll uses androidLayoutProvider even when dir listing is absent', () async {
+    final tempDir = await Directory.systemTemp.createTemp('upp_android_layout_');
+    addTearDown(() => tempDir.delete(recursive: true));
+
+    final pluginFile = File('${tempDir.path}/libupp_morph_client.so');
+    await pluginFile.writeAsBytes(const [0x7f, 0x45, 0x4c, 0x46]);
+
+    final manifest = UppManifest.fromJson(sampleManifestJson);
+    UppPluginScanner.androidLayoutProvider = () async => AndroidUppLayout(
+      nativeLibDir: '${tempDir.path}/nonexistent_selinux_dir',
+      apkPaths: const ['/data/app/base.apk'],
+      bridgePath: '${tempDir.path}/libupp_flclash_bridge.so',
+      pluginPaths: [pluginFile.path],
+      tempDir: tempDir.path,
+    );
+    UppPluginScanner.pluginProber = (path) async => UppPluginInfo(
+      exePath: path,
+      exeName: 'libupp_morph_client.so',
+      manifest: manifest,
+    );
+
+    final found = await UppPluginScanner.discoverAll();
+    expect(found.length, 1);
+    expect(found.single.manifest.protocolType, 'morphstream');
+    expect(UppSchemeCache.activeSchemes, contains('morph'));
   });
 
   test('computeConcordIpcProof matches concord-ipc/1 HMAC-SHA256 vector', () {

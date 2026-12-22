@@ -336,7 +336,7 @@ class _CustomProxiesViewState extends ConsumerState<CustomProxiesView> {
         title: appLocalizations.proxies,
         searchState: AppBarSearchState(onSearch: _handleSearch),
         iconActions: [
-          if (selected.isEmpty && system.isDesktop)
+          if (selected.isEmpty)
             IconButtonData(
               glyph: AppGlyphs.code,
               tooltip: '自定义协议插件 (UPP)',
