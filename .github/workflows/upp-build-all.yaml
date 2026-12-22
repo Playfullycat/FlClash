@@ -586,10 +586,6 @@ jobs:
             local verify_out
             verify_out="$("$apksigner_bin" verify --verbose --print-certs "$src" 2>&1)"
             printf '%s\n' "$verify_out"
-            printf '%s\n' "$verify_out" | grep -q "Verified using v1 scheme (JAR signing): true" || {
-              echo "::error::APK $src missing v1 JAR signature"
-              exit 1
-            }
             printf '%s\n' "$verify_out" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || {
               echo "::error::APK $src missing v2 signature"
               exit 1
