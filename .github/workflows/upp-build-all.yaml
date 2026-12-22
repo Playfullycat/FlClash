@@ -17,6 +17,10 @@ on:
         required: false
         type: boolean
         default: false
+      macos_runner:
+        description: 'macOS hosted runner label (default: macos-26-intel)'
+        required: false
+        default: 'macos-26-intel'
 
 concurrency:
   group: upp-multiplatform-${{ github.ref }}
@@ -194,7 +198,7 @@ jobs:
   macos:
     name: macOS (arm64 & amd64)
     needs: meta
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     steps:
       - name: Checkout FlClash fork
         uses: actions/checkout@v4
@@ -345,9 +349,12 @@ jobs:
           print(f"Verified tsnet pin OK: {digest.decode()}")
           PY
 
-            if [ "$arch" = "arm64" ]; then
+            local host_machine
+            host_machine="$(uname -m)"
+            if { [ "$arch" = "arm64" ] && [ "$host_machine" = "arm64" ]; } || \
+               { [ "$arch" = "amd64" ] && [ "$host_machine" = "x86_64" ]; }; then
               "$macos_dir/plugins/morph-client" --manifest | grep -q '"morphstream"'
-              echo "macOS arm64 morph-client --manifest smoke check OK"
+              echo "macOS ${arch} morph-client --manifest smoke check OK on ${host_machine}"
             fi
 
             local stage_dmg="$RUNNER_TEMP/dmg-stage-${arch}"
