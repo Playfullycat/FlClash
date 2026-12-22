@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/core/api/channels/ffi_channel.dart';
+import 'package:fl_clash/core/api/channels/upp_android_channel.dart';
 import 'package:fl_clash/core/api/frame_channel.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
@@ -73,7 +73,7 @@ class Service {
 
   @visibleForTesting
   static SessionFrameChannel Function({void Function(int session)? onSession})
-  framesFactory = FfiFrameChannel.new;
+  framesFactory = createAndroidSessionChannel;
 
   /// The frames of the Core's JSON-RPC session.
   late final SessionFrameChannel frames = framesFactory(

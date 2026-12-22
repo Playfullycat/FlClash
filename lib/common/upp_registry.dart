@@ -205,7 +205,59 @@ abstract final class UppSchemeCache {
 
 /// Discovers, validates, installs, and removes UPP v1 protocol plugin binaries.
 abstract final class UppPluginScanner {
-  static String get pluginsDirPath => p.join(appPath.executableDirPath, 'plugins');
+  static String? _cachedAndroidNativeLibDir;
+
+  /// Resolves the Android app's extracted `nativeLibraryDir` by scanning `/proc/self/maps`.
+  static String? resolveAndroidNativeLibDir() {
+    if (!system.isAndroid) {
+      return null;
+    }
+    if (_cachedAndroidNativeLibDir != null) {
+      return _cachedAndroidNativeLibDir;
+    }
+    try {
+      final lines = File('/proc/self/maps').readAsLinesSync();
+      for (final line in lines) {
+        final slashIdx = line.indexOf('/');
+        if (slashIdx < 0) continue;
+        final mapped = line.substring(slashIdx).trim();
+        if (mapped.endsWith('/libconcord.so') ||
+            mapped.endsWith('/libflutter.so') ||
+            mapped.endsWith('/libapp.so')) {
+          _cachedAndroidNativeLibDir = p.dirname(mapped);
+          return _cachedAndroidNativeLibDir;
+        }
+      }
+    } catch (_) {
+      // Fall through to executableDirPath fallback if /proc/self/maps is unreadable.
+    }
+    return null;
+  }
+
+  static String get pluginsDirPath {
+    if (system.isAndroid) {
+      return resolveAndroidNativeLibDir() ??
+          p.join(appPath.executableDirPath, 'plugins');
+    }
+    return p.join(appPath.executableDirPath, 'plugins');
+  }
+
+  /// Returns whether [fileName] is a bundled Android UPP plugin binary (`libupp_*.so`),
+  /// excluding the host bridge executable `libupp_flclash_bridge.so`.
+  static bool isAndroidUppPluginFileName(String fileName) {
+    return fileName.startsWith('libupp_') &&
+        fileName.endsWith('.so') &&
+        fileName != 'libupp_flclash_bridge.so';
+  }
+
+  /// Locates `libupp_flclash_bridge.so` in Android `nativeLibraryDir`, or null if absent.
+  static String? resolveAndroidBridgeBinaryPath() {
+    if (!system.isAndroid) {
+      return null;
+    }
+    final candidate = p.join(pluginsDirPath, 'libupp_flclash_bridge.so');
+    return File(candidate).existsSync() ? candidate : null;
+  }
 
   static Future<List<UppPluginInfo>> discoverAll({String? directoryPath}) async {
     final dirPath = directoryPath ?? pluginsDirPath;
@@ -299,6 +351,13 @@ abstract final class UppPluginScanner {
   static bool _isCandidateExecutable(String filePath) {
     if (system.isWindows) {
       return p.extension(filePath).toLowerCase() == '.exe';
+    }
+    if (system.isAndroid) {
+      return isAndroidUppPluginFileName(p.basename(filePath));
+    }
+    final base = p.basename(filePath);
+    if (base.startsWith('.')) {
+      return false;
     }
     final ext = p.extension(filePath).toLowerCase();
     return ext.isEmpty || ext == '.bin' || ext == '.sh';

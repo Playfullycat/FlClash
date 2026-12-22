@@ -254,6 +254,32 @@ val concordWorkspace =
         rootProject.layout.projectDirectory.dir("..").asFile.resolve(config["concord_dir"] ?: "concord")
     }
 
+abstract class StagePrebuiltCore : DefaultTask() {
+    @get:Inject
+    abstract val fileSystemOperations: FileSystemOperations
+
+    @get:InputDirectory
+    abstract val inputDirectory: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun stage() {
+        val out = outputDirectory.get().asFile
+        fileSystemOperations.delete { delete(out) }
+        fileSystemOperations.copy {
+            from(inputDirectory)
+            into(outputDirectory)
+        }
+    }
+}
+
+val uppPrebuiltCoreJniDir =
+    System.getenv("UPP_PREBUILT_CORE_JNI_DIR")
+        ?.takeIf { it.isNotBlank() }
+        ?.let(::File)
+
 val cargoCore =
     tasks.register<CargoBuild>("cargoCore") {
         outputs.upToDateWhen { false }
@@ -269,9 +295,23 @@ val cargoCore =
         outputDirectory.set(layout.buildDirectory.dir("cargo/jniLibs"))
     }
 
+val prebuiltCore =
+    if (uppPrebuiltCoreJniDir != null) {
+        tasks.register<StagePrebuiltCore>("stagePrebuiltCore") {
+            inputDirectory.set(uppPrebuiltCoreJniDir)
+            outputDirectory.set(layout.buildDirectory.dir("prebuilt/jniLibs"))
+        }
+    } else {
+        null
+    }
+
 androidComponents {
     onVariants { variant ->
-        variant.sources.jniLibs?.addGeneratedSourceDirectory(cargoCore, CargoBuild::outputDirectory)
+        if (prebuiltCore != null) {
+            variant.sources.jniLibs?.addGeneratedSourceDirectory(prebuiltCore, StagePrebuiltCore::outputDirectory)
+        } else {
+            variant.sources.jniLibs?.addGeneratedSourceDirectory(cargoCore, CargoBuild::outputDirectory)
+        }
     }
 }
 

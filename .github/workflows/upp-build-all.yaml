@@ -1,0 +1,616 @@
+name: UPP Multi-Platform Build
+
+on:
+  push:
+    branches:
+      - upp-v1
+    tags:
+      - 'v*-upp*'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream concord-net/FlClash tag (empty = auto from pubspec.yaml)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish GitHub Release with Windows, macOS, and Android packages'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: upp-multiplatform-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.50.3'
+  NDK_VERSION: r28c
+  CA_BUNDLE: cacert-2026-09-25.pem
+  CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
+
+jobs:
+  meta:
+    name: Resolve Version Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      upstream_tag: ${{ steps.ver.outputs.upstream_tag }}
+    steps:
+      - name: Checkout pubspec
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: pubspec.yaml
+          sparse-checkout-cone-mode: false
+
+      - name: Extract FlClash version & upstream tag
+        id: ver
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version: \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' pubspec.yaml | head -n 1)"
+          if [ -z "$version" ]; then
+            echo "::error::Failed to parse version from pubspec.yaml"
+            exit 1
+          fi
+          upstream_tag="${{ inputs.upstream_tag }}"
+          if [ -z "$upstream_tag" ]; then
+            upstream_tag="v${version}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=${upstream_tag}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${version}, upstream_tag=${upstream_tag}"
+
+  windows:
+    name: Windows (amd64)
+    needs: meta
+    runs-on: windows-2022
+    steps:
+      - name: Enable git long paths
+        run: git config --global core.longpaths true
+
+      - name: Checkout FlClash fork
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Checkout morphstream-rs (private via deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: Playfullycat/morphstream-rs
+          ref: main
+          path: _morphstream
+          ssh-key: ${{ secrets.MORPHSTREAM_DEPLOY_KEY }}
+
+      - name: Setup Rust cache (morphstream + native)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: upp-win-amd64-${{ needs.meta.outputs.version }}
+          workspaces: |
+            _morphstream
+            plugins/native/rust
+          cache-directories: .dart_tool/hooks_runner
+
+      - name: Build morph-client & upp-flclash-bridge (Windows x64)
+        working-directory: _morphstream
+        run: cargo build --release -p morph-client -p morph-upp
+
+      - name: Fetch CA certificates
+        shell: bash
+        run: |
+          mkdir -p concord/assets
+          bundle=concord/assets/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      - name: Install NASM (BoringSSL x86_64)
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y > /dev/null
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: master
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Skip Concord build hook
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw pubspec.yaml
+          $updated = [regex]::Replace($content, '(?ms)(setup:\r?\n\s+build_assets:\s+)true', '${1}false')
+          [System.IO.File]::WriteAllText((Resolve-Path pubspec.yaml).Path, $updated, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Install dependencies, analyze & test UPP
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test test/upp_registry_test.dart
+
+      - name: Build Windows Release UI
+        run: flutter build windows --release
+
+      - name: Assemble standalone Windows UPP portable zip
+        shell: pwsh
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          UPSTREAM_TAG: ${{ needs.meta.outputs.upstream_tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dl = Join-Path $env:RUNNER_TEMP "win-dl"
+          $orig = Join-Path $env:RUNNER_TEMP "win-orig"
+          $stage = Join-Path $env:RUNNER_TEMP "win-stage"
+          New-Item -ItemType Directory -Force -Path $dl, $orig, $stage, "dist-upp" | Out-Null
+
+          $zipName = "FlClash-$env:VER-windows-amd64-portable.zip"
+          $sumsName = "FlClash-$env:VER-SHA256SUMS"
+          $baseUrl = "https://github.com/concord-net/FlClash/releases/download/$env:UPSTREAM_TAG"
+          curl.exe -fsSL --retry 3 -o (Join-Path $dl $zipName) "$baseUrl/$zipName"
+          curl.exe -fsSL --retry 3 -o (Join-Path $dl $sumsName) "$baseUrl/$sumsName"
+
+          $expected = (Get-Content -LiteralPath (Join-Path $dl $sumsName) | Where-Object { $_ -match [regex]::Escape($zipName) } | Select-Object -First 1).Split(" ")[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dl $zipName)).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch for $zipName (expected=$expected actual=$actual)" }
+
+          Expand-Archive -LiteralPath (Join-Path $dl $zipName) -DestinationPath $orig -Force
+          $origCore = Get-ChildItem -LiteralPath $orig -Filter "FlClashCore.exe" -Recurse | Select-Object -First 1
+          if (-not $origCore) { throw "FlClashCore.exe not found inside $zipName" }
+
+          Copy-Item -Path (Join-Path $origCore.DirectoryName "*") -Destination $stage -Recurse -Force
+          Copy-Item -Path "build\windows\x64\runner\Release\*" -Destination $stage -Recurse -Force
+          Move-Item -Force -LiteralPath (Join-Path $stage "FlClashCore.exe") -Destination (Join-Path $stage "FlClashCore.orig.exe")
+          Copy-Item -Force "_morphstream\target\release\upp-flclash-bridge.exe" (Join-Path $stage "FlClashCore.exe")
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "plugins") | Out-Null
+          Copy-Item -Force "_morphstream\target\release\morph-client.exe" (Join-Path $stage "plugins\morph-client.exe")
+
+          $manifestPath = Join-Path $stage "manifest.json"
+          if (Test-Path -LiteralPath $manifestPath) {
+            $coreHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $stage "FlClashCore.exe")).Hash.ToLowerInvariant()
+            $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+            $manifest.coreSha256 = $coreHash
+            [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+          }
+
+          $manifestOut = & (Join-Path $stage "plugins\morph-client.exe") --manifest
+          if ($LASTEXITCODE -ne 0 -or ($manifestOut -notmatch "morphstream")) {
+            throw "morph-client.exe --manifest smoke check failed: $manifestOut"
+          }
+          Write-Host "Smoke check OK: $manifestOut"
+
+          $outZip = "dist-upp\FlClash-UPP-$env:VER-windows-amd64-portable.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $outZip -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-UPP-windows-amd64
+          path: dist-upp/*.zip
+          overwrite: true
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    needs: meta
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+            xcode_arch: arm64
+          - arch: amd64
+            rust_target: x86_64-apple-darwin
+            xcode_arch: x86_64
+    steps:
+      - name: Checkout FlClash fork
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Checkout morphstream-rs (private via deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: Playfullycat/morphstream-rs
+          ref: main
+          path: _morphstream
+          ssh-key: ${{ secrets.MORPHSTREAM_DEPLOY_KEY }}
+
+      - name: Add Rust target for macOS ${{ matrix.arch }}
+        run: rustup target add ${{ matrix.rust_target }}
+
+      - name: Setup Rust cache (morphstream + native)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: upp-macos-${{ matrix.arch }}-${{ needs.meta.outputs.version }}
+          workspaces: |
+            _morphstream
+            plugins/native/rust
+          cache-directories: .dart_tool/hooks_runner
+
+      - name: Build morph-client & upp-flclash-bridge (macOS ${{ matrix.arch }})
+        working-directory: _morphstream
+        run: cargo build --release --target ${{ matrix.rust_target }} -p morph-client -p morph-upp
+
+      - name: Download & verify official macOS core artifacts
+        shell: bash
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          UPSTREAM_TAG: ${{ needs.meta.outputs.upstream_tag }}
+          ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/macos-dl"
+          orig="$RUNNER_TEMP/macos-orig"
+          mnt="/tmp/flclash_orig_${ARCH}"
+          mkdir -p "$dl" "$orig" "$mnt"
+
+          dmg="FlClash-${VER}-macos-${ARCH}.dmg"
+          sums="FlClash-${VER}-SHA256SUMS"
+          base="https://github.com/concord-net/FlClash/releases/download/${UPSTREAM_TAG}"
+          curl -fsSL --retry 3 -o "$dl/$dmg" "$base/$dmg"
+          curl -fsSL --retry 3 -o "$dl/$sums" "$base/$sums"
+
+          expected="$(grep " ${dmg}$" "$dl/$sums" | awk '{print $1}' | tr 'A-F' 'a-f')"
+          actual="$(shasum -a 256 "$dl/$dmg" | awk '{print $1}' | tr 'A-F' 'a-f')"
+          if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+            echo "::error::SHA-256 mismatch for $dmg (expected=$expected actual=$actual)"
+            exit 1
+          fi
+
+          yes | hdiutil attach -nobrowse -readonly -noverify -mountpoint "$mnt" "$dl/$dmg" >/dev/null
+          app_path="$(find "$mnt" -maxdepth 2 -name '*.app' | head -n 1)"
+          cp -f "$app_path/Contents/MacOS/FlClashCore" "$orig/FlClashCore.orig"
+          cp -f "$app_path/Contents/MacOS/libconcord_tsnet.dylib" "$orig/libconcord_tsnet.dylib"
+          hdiutil detach "$mnt" -force || true
+
+          # Stage FlClashCore (upp-flclash-bridge) + untouched libconcord_tsnet.dylib for Xcode Stage Core phase
+          mkdir -p libclash/macos/upp
+          printf 'upp\n' > libclash/macos/current
+          cp -f "_morphstream/target/${RUST_TARGET}/release/upp-flclash-bridge" libclash/macos/upp/FlClashCore
+          cp -f "$orig/libconcord_tsnet.dylib" libclash/macos/upp/libconcord_tsnet.dylib
+          chmod 755 libclash/macos/upp/FlClashCore
+          printf '{"files":["FlClashCore","libconcord_tsnet.dylib"]}\n' > libclash/macos/upp/manifest.json
+
+      - name: Setup Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app || sudo xcode-select -s /Applications/Xcode_26.2.app || true
+          xcodebuild -version
+
+      - name: Fetch CA certificates
+        shell: bash
+        run: |
+          mkdir -p concord/assets
+          bundle=concord/assets/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | shasum -a 256 -c -
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Skip Concord build hook
+        shell: bash
+        run: |
+          python3 -c '
+          import re, pathlib
+          p = pathlib.Path("pubspec.yaml")
+          s = p.read_text(encoding="utf-8")
+          s = re.sub(r"(?ms)(setup:\r?\n\s+build_assets:\s+)true", r"\g<1>false", s, count=1)
+          p.write_text(s, encoding="utf-8")
+          '
+
+      - name: Disable Impeller on Intel macOS
+        if: matrix.arch == 'amd64'
+        run: plutil -replace FLTEnableImpeller -bool NO macos/Runner/Info.plist
+
+      - name: Install dependencies & build macOS Release app
+        env:
+          FLUTTER_XCODE_ARCHS: ${{ matrix.xcode_arch }}
+          FLUTTER_MACOS_ARM64_ONLY: 'false'
+        run: |
+          flutter pub get
+          flutter build macos --release
+
+      - name: Bundle UPP core, plugin, verify tsnet pin & create DMG
+        shell: bash
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          XCODE_ARCH: ${{ matrix.xcode_arch }}
+        run: |
+          set -euo pipefail
+          orig="$RUNNER_TEMP/macos-orig"
+          app_path="$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n 1)"
+          macos_dir="$app_path/Contents/MacOS"
+
+          cp -f "$orig/FlClashCore.orig" "$macos_dir/FlClashCore.orig"
+          mkdir -p "$macos_dir/plugins"
+          cp -f "_morphstream/target/${RUST_TARGET}/release/morph-client" "$macos_dir/plugins/morph-client"
+          chmod 755 "$macos_dir/FlClashCore" "$macos_dir/FlClashCore.orig" "$macos_dir/plugins/morph-client"
+
+          # Ad-hoc sign executables and outer bundle WITHOUT --deep so libconcord_tsnet.dylib stays byte-identical!
+          codesign --force --sign - "$macos_dir/FlClashCore"
+          codesign --force --sign - "$macos_dir/FlClashCore.orig"
+          codesign --force --sign - "$macos_dir/plugins/morph-client"
+          codesign --force --sign - "$app_path"
+
+          # Verify architecture slices and tsnet SHA-256 pin inside FlClashCore.orig
+          for bin in "$macos_dir/FlClash" "$macos_dir/FlClashCore" "$macos_dir/FlClashCore.orig" "$macos_dir/plugins/morph-client"; do
+            got="$(lipo -archs "$bin" | xargs)"
+            if [ "$got" != "$XCODE_ARCH" ]; then
+              echo "::error::$bin arch mismatch: got '$got', expected '$XCODE_ARCH'"
+              exit 1
+            fi
+          done
+          python3 - "$macos_dir/FlClashCore.orig" "$macos_dir/libconcord_tsnet.dylib" <<'PY'
+          import hashlib, pathlib, sys
+          core = pathlib.Path(sys.argv[1]).read_bytes()
+          lib = pathlib.Path(sys.argv[2]).read_bytes()
+          digest = hashlib.sha256(lib).hexdigest().encode("ascii")
+          if digest not in core:
+              raise SystemExit(f"tsnet SHA-256 pin broken: {digest.decode()} missing from FlClashCore.orig")
+          print(f"Verified tsnet pin OK: {digest.decode()}")
+          PY
+
+          if [ "$ARCH" = "arm64" ]; then
+            "$macos_dir/plugins/morph-client" --manifest | grep -q '"morphstream"'
+            echo "macOS arm64 morph-client --manifest smoke check OK"
+          fi
+
+          stage_dmg="$RUNNER_TEMP/dmg-stage-${ARCH}"
+          rm -rf "$stage_dmg"
+          mkdir -p "$stage_dmg" dist-upp
+          cp -RH "$app_path" "$stage_dmg/"
+          ln -s /Applications "$stage_dmg/Applications"
+          hdiutil create -volname "FlClash UPP" -srcfolder "$stage_dmg" -ov -format UDZO \
+            "dist-upp/FlClash-UPP-${VER}-macos-${ARCH}.dmg"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-UPP-macos-${{ matrix.arch }}
+          path: dist-upp/*.dmg
+          overwrite: true
+
+  android:
+    name: Android (arm64-v8a & x86_64)
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout FlClash fork
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Checkout morphstream-rs (private via deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: Playfullycat/morphstream-rs
+          ref: main
+          path: _morphstream
+          ssh-key: ${{ secrets.MORPHSTREAM_DEPLOY_KEY }}
+
+      - name: Add Android Rust targets
+        run: rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+          link-to-sdk: true
+
+      - name: Setup Rust cache (morphstream + native)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: upp-android-${{ needs.meta.outputs.version }}
+          workspaces: |
+            _morphstream
+            plugins/native/rust
+          cache-directories: .dart_tool/hooks_runner
+
+      - name: Cross-compile morph-client & upp-flclash-bridge for Android
+        working-directory: _morphstream
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          cargo ndk -t arm64-v8a -t x86_64 --platform 24 build --release -p morph-client -p morph-upp
+
+      - name: Download official Android APKs & stage prebuilt jniLibs
+        shell: bash
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          UPSTREAM_TAG: ${{ needs.meta.outputs.upstream_tag }}
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/android-dl"
+          jni="$RUNNER_TEMP/prebuilt-jni"
+          mkdir -p "$dl" "$jni/arm64-v8a" "$jni/x86_64"
+
+          sums="FlClash-${VER}-SHA256SUMS"
+          base="https://github.com/concord-net/FlClash/releases/download/${UPSTREAM_TAG}"
+          curl -fsSL --retry 3 -o "$dl/$sums" "$base/$sums"
+
+          strip_bin="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-strip | head -n 1)"
+
+          extract_abi() {
+            local rel_arch="$1"
+            local abi="$2"
+            local triple="$3"
+            local apk="FlClash-${VER}-android-${rel_arch}.apk"
+            curl -fsSL --retry 3 -o "$dl/$apk" "$base/$apk"
+            local expected actual
+            expected="$(grep " ${apk}$" "$dl/$sums" | awk '{print $1}' | tr 'A-F' 'a-f')"
+            actual="$(sha256sum "$dl/$apk" | awk '{print $1}' | tr 'A-F' 'a-f')"
+            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+              echo "::error::SHA-256 mismatch for $apk (expected=$expected actual=$actual)"
+              exit 1
+            fi
+            unzip -oj "$dl/$apk" \
+              "lib/${abi}/libconcord.so" \
+              "lib/${abi}/libconcord_tsnet.so" \
+              "lib/${abi}/libcore_jni.so" \
+              -d "$jni/$abi"
+            cp -f "_morphstream/target/${triple}/release/morph-client" "$jni/$abi/libupp_morph_client.so"
+            cp -f "_morphstream/target/${triple}/release/upp-flclash-bridge" "$jni/$abi/libupp_flclash_bridge.so"
+            if [ -n "$strip_bin" ]; then
+              "$strip_bin" "$jni/$abi/libupp_morph_client.so" "$jni/$abi/libupp_flclash_bridge.so" || true
+            fi
+            chmod 755 "$jni/$abi/"*.so
+            ls -lh "$jni/$abi"
+          }
+
+          extract_abi arm64 arm64-v8a aarch64-linux-android
+          extract_abi amd64 x86_64 x86_64-linux-android
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Configure optional Android Release signing
+        if: env.KEYSTORE_BASE64 != ''
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE }}
+          SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
+          chmod 600 android/app/keystore.jks
+          {
+            printf 'keyAlias=%s\n' "$SIGNING_KEY_ALIAS"
+            printf 'storePassword=%s\n' "$SIGNING_STORE_PASSWORD"
+            printf 'keyPassword=%s\n' "$SIGNING_KEY_PASSWORD"
+          } >> android/local.properties
+
+      - name: Fetch CA certificates
+        shell: bash
+        run: |
+          mkdir -p concord/assets
+          bundle=concord/assets/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      - name: Skip Concord build hook
+        run: |
+          python3 -c '
+          import re, pathlib
+          p = pathlib.Path("pubspec.yaml")
+          s = p.read_text(encoding="utf-8")
+          s = re.sub(r"(?ms)(setup:\r?\n\s+build_assets:\s+)true", r"\g<1>false", s, count=1)
+          p.write_text(s, encoding="utf-8")
+          '
+
+      - name: Install dependencies & build Android APKs
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          UPP_PREBUILT_CORE_JNI_DIR: ${{ runner.temp }}/prebuilt-jni
+        run: |
+          flutter pub get
+          flutter build apk --release --split-per-abi --target-platform android-arm64,android-x64
+
+      - name: Verify bundled UPP binaries inside APKs
+        shell: bash
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-upp
+          check_apk() {
+            local abi="$1"
+            local src="build/app/outputs/flutter-apk/app-${abi}-release.apk"
+            local dst="dist-upp/FlClash-UPP-${VER}-android-${abi}.apk"
+            for so in libconcord.so libconcord_tsnet.so libcore_jni.so libupp_flclash_bridge.so libupp_morph_client.so; do
+              unzip -l "$src" | grep -q "lib/${abi}/${so}" || {
+                echo "::error::Missing lib/${abi}/${so} in $src"
+                exit 1
+              }
+            done
+            cp -f "$src" "$dst"
+            ls -lh "$dst"
+          }
+          check_apk arm64-v8a
+          check_apk x86_64
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-UPP-android
+          path: dist-upp/*.apk
+          overwrite: true
+
+  release:
+    name: Assemble Checksums & Publish Release
+    needs: [meta, windows, macos, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all 3-platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: FlClash-UPP-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum FlClash-UPP-* > "FlClash-UPP-${VER}-SHA256SUMS.txt"
+          cat "FlClash-UPP-${VER}-SHA256SUMS.txt"
+
+      - name: Upload combined 3-platform bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlClash-UPP-All-Platforms
+          path: release-assets/*
+          overwrite: true
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-upp', needs.meta.outputs.version) }}
+          name: FlClash UPP ${{ needs.meta.outputs.version }} (Windows / macOS / Android)
+          body: |
+            Automated 3-platform **FlClash UPP v1 + MorphStream v2.0** build based on upstream `concord-net/FlClash` `${{ needs.meta.outputs.upstream_tag }}`.
+
+            ### Included Packages
+            - **Windows (amd64)**: `FlClash-UPP-${{ needs.meta.outputs.version }}-windows-amd64-portable.zip` (extract and run `FlClash.exe`)
+            - **macOS (Apple Silicon / Intel)**: `FlClash-UPP-${{ needs.meta.outputs.version }}-macos-arm64.dmg` & `FlClash-UPP-${{ needs.meta.outputs.version }}-macos-amd64.dmg`
+            - **Android (arm64-v8a / x86_64)**: `FlClash-UPP-${{ needs.meta.outputs.version }}-android-arm64-v8a.apk` & `FlClash-UPP-${{ needs.meta.outputs.version }}-android-x86_64.apk`
+            - **Checksums**: `FlClash-UPP-${{ needs.meta.outputs.version }}-SHA256SUMS.txt`
+          files: release-assets/*
+          overwrite_files: true

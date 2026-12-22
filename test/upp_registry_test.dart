@@ -1,4 +1,9 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/core/api/channels/upp_android_channel.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -51,8 +56,8 @@ void main() {
     expect(manifest.fields.length, 4);
 
     final def = manifest.buildDefaultDefinition(
-      name: 'Bage-DE',
-      server: '185.58.159.63',
+      name: 'Edge-DE',
+      server: '198.51.100.42',
       port: 443,
     );
     expect(def['type'], 'morphstream');
@@ -106,5 +111,41 @@ void main() {
     expect(switched.port, 443);
     expect(switched.definition['pool_size'], 4);
     expect(switched.requiredKeys, containsAll(['server', 'port', 'psk']));
+  });
+
+  test('filters Android nativeLibraryDir libupp_*.so candidates cleanly', () {
+    expect(
+      UppPluginScanner.isAndroidUppPluginFileName('libupp_morph_client.so'),
+      isTrue,
+    );
+    expect(
+      UppPluginScanner.isAndroidUppPluginFileName('libupp_flclash_bridge.so'),
+      isFalse,
+    );
+    expect(
+      UppPluginScanner.isAndroidUppPluginFileName('libconcord.so'),
+      isFalse,
+    );
+    expect(
+      UppPluginScanner.isAndroidUppPluginFileName('libflutter.so'),
+      isFalse,
+    );
+  });
+
+  test('computeConcordIpcProof matches concord-ipc/1 HMAC-SHA256 vector', () {
+    const token = '0123456789abcdef0123456789abcdef';
+    final nonceI = List<int>.filled(16, 0x11);
+    final nonceR = List<int>.filled(16, 0x22);
+    final proof = computeConcordIpcProof(token, 1, nonceI, nonceR);
+
+    final expectedMsg = BytesBuilder()
+      ..add(utf8.encode('concord-ipc/1'))
+      ..addByte(1)
+      ..add(nonceI)
+      ..add(nonceR);
+    final expected = Hmac(sha256, utf8.encode(token))
+        .convert(expectedMsg.takeBytes())
+        .bytes;
+    expect(proof, Uint8List.fromList(expected));
   });
 }
