@@ -9,6 +9,7 @@ import 'dart:math';
 import 'constant.dart';
 import 'input_limits.dart';
 import 'print.dart';
+import 'upp_registry.dart';
 
 extension StringExtension on String {
   bool get isUrl => webUri != null;
@@ -26,10 +27,12 @@ extension StringExtension on String {
 
   bool get isShareLink {
     final index = indexOf('://');
-    return index > 0 &&
-        length > index + 3 &&
-        !contains('\n') &&
-        shareLinkSchemes.contains(substring(0, index).toLowerCase());
+    if (index <= 0 || length <= index + 3 || contains('\n')) {
+      return false;
+    }
+    final scheme = substring(0, index).toLowerCase();
+    return shareLinkSchemes.contains(scheme) ||
+        UppSchemeCache.activeSchemes.contains(scheme);
   }
 
   dynamic get splitByMultipleSeparators {

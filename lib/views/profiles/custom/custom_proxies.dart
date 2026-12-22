@@ -7,6 +7,7 @@ import 'package:fl_clash/models/models.dart' hide FileInfo;
 import 'package:fl_clash/pages/editor.dart';
 import 'package:fl_clash/providers/providers.dart';
 import 'package:fl_clash/ui/icons/icons.dart';
+import 'package:fl_clash/views/config/upp_plugins.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -334,6 +335,18 @@ class _CustomProxiesViewState extends ConsumerState<CustomProxiesView> {
       child: Scaffold(
         title: appLocalizations.proxies,
         searchState: AppBarSearchState(onSearch: _handleSearch),
+        iconActions: [
+          if (selected.isEmpty && system.isDesktop)
+            IconButtonData(
+              glyph: AppGlyphs.code,
+              tooltip: '自定义协议插件 (UPP)',
+              onPressed: () {
+                unawaited(
+                  BaseNavigator.push<void>(context, const UppPluginsView()),
+                );
+              },
+            ),
+        ],
         actions: [
           if (selected.isEmpty)
             ListEditorAddAction(
@@ -428,7 +441,11 @@ class _NodeItem extends ConsumerWidget {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
-      subtitle: Text(proxy.type, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(
+        UppSchemeCache.byType(proxy.type)?.manifest.displayName ?? proxy.type,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [

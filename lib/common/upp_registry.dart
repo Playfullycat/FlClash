@@ -1,0 +1,313 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+
+import 'exception.dart';
+import 'path.dart';
+import 'print.dart';
+import 'system.dart';
+
+const int uppSupportedApiVersion = 1;
+const Duration _manifestTimeout = Duration(seconds: 3);
+
+final RegExp _safeUppIdPattern = RegExp(r'^[a-z][a-z0-9_-]*$');
+
+const Set<String> _reservedBuiltinProtocols = {
+  'socks5',
+  'socks',
+  'http',
+  'https',
+  'ss',
+  'shadowsocks',
+  'ssr',
+  'vmess',
+  'vless',
+  'trojan',
+  'hysteria',
+  'hysteria2',
+  'hy2',
+  'tuic',
+  'wireguard',
+  'wg',
+  'direct',
+  'reject',
+  'dns',
+  'ssh',
+  'snell',
+  'anytls',
+  'file',
+};
+
+/// Single UPP v1 protocol form field declared by `<plugin> --manifest`.
+@immutable
+class UppFieldSpec {
+  final String key;
+  final String label;
+  final String fieldType;
+  final bool required;
+  final Object? defaultValue;
+
+  const UppFieldSpec({
+    required this.key,
+    required this.label,
+    required this.fieldType,
+    this.required = false,
+    this.defaultValue,
+  });
+
+  factory UppFieldSpec.fromJson(Map<String, dynamic> json) {
+    final key = (json['key'] as String? ?? '').trim();
+    if (key.isEmpty) {
+      throw const FormatException('UPP field missing non-empty key');
+    }
+    return UppFieldSpec(
+      key: key,
+      label: (json['label'] as String? ?? key).trim(),
+      fieldType: (json['field_type'] as String? ?? 'string').trim().toLowerCase(),
+      required: json['required'] == true,
+      defaultValue: json['default'],
+    );
+  }
+}
+
+/// Strongly-typed UPP v1 manifest returned by `<plugin> --manifest`.
+@immutable
+class UppManifest {
+  final int apiVersion;
+  final String protocolType;
+  final String displayName;
+  final String uriScheme;
+  final List<String> capabilities;
+  final List<UppFieldSpec> fields;
+
+  const UppManifest({
+    required this.apiVersion,
+    required this.protocolType,
+    required this.displayName,
+    required this.uriScheme,
+    required this.capabilities,
+    required this.fields,
+  });
+
+  factory UppManifest.fromJson(Map<String, dynamic> json) {
+    final version = json['api_version'];
+    if (version is! int || version != uppSupportedApiVersion) {
+      throw FormatException('unsupported UPP api_version: $version');
+    }
+    final protocolType = (json['protocol_type'] as String? ?? '')
+        .trim()
+        .toLowerCase();
+    final displayName = (json['display_name'] as String? ?? '').trim();
+    final uriScheme = (json['uri_scheme'] as String? ?? '')
+        .trim()
+        .toLowerCase();
+    if (protocolType.isEmpty || displayName.isEmpty || uriScheme.isEmpty) {
+      throw const FormatException(
+        'protocol_type, display_name, and uri_scheme must be non-empty',
+      );
+    }
+    if (!_safeUppIdPattern.hasMatch(protocolType) ||
+        !_safeUppIdPattern.hasMatch(uriScheme)) {
+      throw FormatException(
+        'invalid identifier format: $protocolType / $uriScheme',
+      );
+    }
+    if (_reservedBuiltinProtocols.contains(protocolType) ||
+        _reservedBuiltinProtocols.contains(uriScheme)) {
+      throw FormatException(
+        'plugin cannot override built-in Clash protocol/scheme ($protocolType / $uriScheme)',
+      );
+    }
+    final rawCaps = json['capabilities'] as List? ?? const [];
+    final caps = [
+      for (final item in rawCaps)
+        if (item is String && item.trim().isNotEmpty) item.trim().toLowerCase(),
+    ];
+    final rawFields = json['fields'] as List? ?? const [];
+    final fields = [
+      for (final item in rawFields)
+        if (item is Map) UppFieldSpec.fromJson(Map<String, dynamic>.from(item)),
+    ];
+    return UppManifest(
+      apiVersion: version,
+      protocolType: protocolType,
+      displayName: displayName,
+      uriScheme: uriScheme,
+      capabilities: List.unmodifiable(caps),
+      fields: List.unmodifiable(fields),
+    );
+  }
+
+  Map<String, dynamic> buildDefaultDefinition({
+    String name = '',
+    String? server,
+    int? port,
+  }) {
+    final def = <String, dynamic>{
+      'name': name,
+      'type': protocolType,
+      if (server != null && server.isNotEmpty) 'server': server,
+      'port': ?port,
+      'udp': true,
+    };
+    for (final field in fields) {
+      if (field.defaultValue != null) {
+        def[field.key] = field.defaultValue;
+      }
+    }
+    return def;
+  }
+}
+
+/// Verified UPP v1 plugin executable discovered on disk.
+@immutable
+class UppPluginInfo {
+  final String exePath;
+  final String exeName;
+  final UppManifest manifest;
+
+  const UppPluginInfo({
+    required this.exePath,
+    required this.exeName,
+    required this.manifest,
+  });
+}
+
+/// Synchronous in-memory cache of discovered UPP v1 plugins for link validation and forms.
+abstract final class UppSchemeCache {
+  static List<UppPluginInfo> _plugins = const [];
+  static Map<String, UppPluginInfo> _byType = const {};
+  static Set<String> _schemes = const {};
+
+  static List<UppPluginInfo> get plugins => _plugins;
+
+  static Set<String> get activeSchemes => _schemes;
+
+  static UppPluginInfo? byType(String protocolType) =>
+      _byType[protocolType.trim().toLowerCase()];
+
+  static void replaceAll(List<UppPluginInfo> discovered) {
+    final byType = <String, UppPluginInfo>{};
+    final schemes = <String>{};
+    for (final plugin in discovered) {
+      byType[plugin.manifest.protocolType] = plugin;
+      schemes.add(plugin.manifest.uriScheme);
+    }
+    _plugins = List.unmodifiable(byType.values);
+    _byType = Map.unmodifiable(byType);
+    _schemes = Set.unmodifiable(schemes);
+  }
+}
+
+/// Discovers, validates, installs, and removes UPP v1 protocol plugin binaries.
+abstract final class UppPluginScanner {
+  static String get pluginsDirPath => p.join(appPath.executableDirPath, 'plugins');
+
+  static Future<List<UppPluginInfo>> discoverAll({String? directoryPath}) async {
+    final dirPath = directoryPath ?? pluginsDirPath;
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) {
+      UppSchemeCache.replaceAll(const []);
+      return const [];
+    }
+
+    final candidates = <File>[];
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is File && _isCandidateExecutable(entity.path)) {
+        candidates.add(entity);
+      }
+    }
+    candidates.sort((a, b) => p.basename(a.path).compareTo(p.basename(b.path)));
+
+    final discovered = <UppPluginInfo>[];
+    for (final file in candidates) {
+      try {
+        discovered.add(await probeBinary(file.path));
+      } catch (error) {
+        commonPrint.log(
+          'Skipping non-UPP executable ${file.path}: $error',
+          logLevel: LogLevel.debug,
+        );
+      }
+    }
+    UppSchemeCache.replaceAll(discovered);
+    return UppSchemeCache.plugins;
+  }
+
+  static Future<UppPluginInfo> probeBinary(String executablePath) async {
+    final exeName = p.basename(executablePath);
+    final result = await Process.run(
+      executablePath,
+      const ['--manifest'],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    ).timeout(_manifestTimeout);
+    if (result.exitCode != 0) {
+      throw MessageException(
+        '$exeName --manifest exited with code ${result.exitCode}',
+      );
+    }
+    final dynamic decoded = jsonDecode(result.stdout as String);
+    if (decoded is! Map) {
+      throw MessageException('$exeName --manifest did not return a JSON object');
+    }
+    final manifest = UppManifest.fromJson(Map<String, dynamic>.from(decoded));
+    return UppPluginInfo(
+      exePath: executablePath,
+      exeName: exeName,
+      manifest: manifest,
+    );
+  }
+
+  static Future<UppPluginInfo> installPluginFromFile(
+    String sourcePath, {
+    String? directoryPath,
+  }) async {
+    final probed = await probeBinary(sourcePath);
+    final dirPath = directoryPath ?? pluginsDirPath;
+    final targetDir = Directory(dirPath);
+    await targetDir.create(recursive: true);
+
+    final targetPath = p.join(dirPath, p.basename(sourcePath));
+    final normalizedSrc = p.normalize(File(sourcePath).absolute.path);
+    final normalizedDst = p.normalize(File(targetPath).absolute.path);
+    if (normalizedSrc.toLowerCase() != normalizedDst.toLowerCase()) {
+      await File(sourcePath).copy(targetPath);
+    }
+    if (!system.isWindows) {
+      await Process.run('chmod', ['+x', targetPath]);
+    }
+    await discoverAll(directoryPath: dirPath);
+    return UppSchemeCache.byType(probed.manifest.protocolType) ?? probed;
+  }
+
+  static Future<void> removePlugin(
+    UppPluginInfo plugin, {
+    String? directoryPath,
+  }) async {
+    final file = File(plugin.exePath);
+    if (await file.exists()) {
+      await file.delete();
+    }
+    await discoverAll(directoryPath: directoryPath);
+  }
+
+  static bool _isCandidateExecutable(String filePath) {
+    if (system.isWindows) {
+      return p.extension(filePath).toLowerCase() == '.exe';
+    }
+    final ext = p.extension(filePath).toLowerCase();
+    return ext.isEmpty || ext == '.bin' || ext == '.sh';
+  }
+}
+
+/// Ready-to-copy prompt for generating new UPP v1 private protocol plugins with AI.
+const String kUppAiGeneratorPrompt = '''
+Design and implement a private anti-DPI proxy protocol client+server in Rust or Go.
+The client binary MUST implement the UPP v1 plugin ABI:
+1. `--manifest`: print UPP v1 JSON (`api_version: 1`, unique `protocol_type`, `display_name`, `uri_scheme`, `capabilities`, `fields`) to stdout and exit 0.
+2. `--upp-stdio`: write logs only to stderr, read JSON-Lines (`configure`, `stats`, `shutdown`) from stdin, write JSON-Lines (`ready`, `stats`, `log`, `error`) to stdout, bind dynamic `127.0.0.1:0` SOCKS5 TCP+UDP listeners enforcing RFC 1929 `username=="upp"` & constant-time `password==local_token`, support optional `upstream_proxy`, and exit 0 immediately on stdin EOF.
+''';

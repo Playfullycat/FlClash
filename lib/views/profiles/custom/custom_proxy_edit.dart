@@ -6,6 +6,7 @@ import 'package:fl_clash/features/form/form.dart';
 import 'package:fl_clash/models/custom_proxy_names.dart';
 import 'package:fl_clash/models/models.dart' hide FileInfo;
 import 'package:fl_clash/providers/providers.dart';
+import 'package:fl_clash/views/config/upp_plugins.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -415,15 +416,97 @@ class _EditCustomProxyViewState extends ConsumerState<EditCustomProxyView> {
 
   Future<void> _handleSelectType() async {
     final capabilities = ref.read(coreCapabilitiesStateProvider);
-    final res = await _selectChoice(
-      title: context.appLocalizations.proxyType,
-      items: customProxyTypes.where(capabilities.supportsProxyType).toList(),
-      selectedOf: (state) => state.type,
+    final uppPlugins =
+        ref.read(uppPluginsProvider).value ?? UppSchemeCache.plugins;
+    final uppTypes = [
+      for (final plugin in uppPlugins)
+        if (!customProxyTypes.contains(plugin.manifest.protocolType))
+          plugin.manifest.protocolType,
+    ];
+    final builtinTypes = customProxyTypes
+        .where(capabilities.supportsProxyType)
+        .toList();
+    final res = await Navigator.of(context).push<String>(
+      PagedSheetRoute(
+        builder: (context) => SelectionSheet<String>(
+          title: context.appLocalizations.proxyType,
+          sections: [
+            if (uppTypes.isNotEmpty)
+              SelectionSection(label: 'UPP 自定义协议插件', items: uppTypes),
+            SelectionSection(label: '内置协议', items: builtinTypes),
+          ],
+          labelBuilder: (item) => switch (UppSchemeCache.byType(item)) {
+            final upp? => '${upp.manifest.displayName} ($item)',
+            null => item,
+          },
+          selectedOf: (ref) =>
+              ref.watch(customProxyProvider.select((state) => state.type)),
+          onSelected: (item) => Navigator.of(context).pop(item),
+        ),
+      ),
     );
     if (res == null) {
       return;
     }
     _syncShown(ref.read(customProxyProvider).withType(res));
+  }
+
+  Widget _buildUppField(CustomProxy proxy, UppFieldSpec field) {
+    final rawVal = proxy.definition[field.key];
+    final hint = field.required
+        ? context.appLocalizations.required
+        : field.defaultValue?.toString();
+    switch (field.fieldType) {
+      case 'bool':
+        final active = rawVal is bool
+            ? rawVal
+            : (field.defaultValue == true);
+        return ProxySwitchFieldRow(
+          title: field.label,
+          value: active,
+          onChanged: (value) => _update(field.key, value),
+        );
+      case 'int':
+        return _buildTextItem(
+          title: field.label,
+          key: field.key,
+          value: rawVal?.toString(),
+          maxLength: 16,
+          hintText: hint,
+          digitsOnly: true,
+          onChanged: (value) {
+            final text = value?.toString().trim() ?? '';
+            _update(field.key, text.isEmpty ? null : int.tryParse(text));
+          },
+        );
+      default:
+        return _buildTextItem(
+          title: field.label,
+          key: field.key,
+          value: rawVal?.toString(),
+          maxLength: TextInputLimits.uri,
+          hintText: hint,
+        );
+    }
+  }
+
+  Widget _buildUppSection(CustomProxy proxy, UppPluginInfo plugin) {
+    final items = <Widget>[
+      for (final field in plugin.manifest.fields)
+        if (field.fieldType != 'secret') _buildUppField(proxy, field),
+      if (plugin.manifest.capabilities.contains('upstream_proxy'))
+        _buildTextItem(
+          title: '前置代理 (upstream_proxy)',
+          key: 'upstream_proxy',
+          value: proxy.definition['upstream_proxy']?.toString(),
+          maxLength: TextInputLimits.uri,
+          hintText: 'socks5://127.0.0.1:1080',
+        ),
+    ];
+    return generateSection(
+      title: '${plugin.manifest.displayName} 协议参数',
+      items: items,
+    );
   }
 
   Future<void> _handleSelectChoice(ProxyField field) async {
@@ -671,6 +754,8 @@ class _EditCustomProxyViewState extends ConsumerState<EditCustomProxyView> {
           issue is DuplicateNameIssue,
     );
     final easyTier = proxy.type == 'easytier';
+    ref.watch(uppPluginsProvider);
+    final uppPlugin = UppSchemeCache.byType(proxy.type);
     final fields = proxy.fields;
     return Scaffold(
       iconActions: [
@@ -700,9 +785,24 @@ class _EditCustomProxyViewState extends ConsumerState<EditCustomProxyView> {
                     ),
                     ProxyPickerFieldRow(
                       title: appLocalizations.proxyType,
-                      value: proxy.type,
+                      value: uppPlugin != null
+                          ? '${uppPlugin.manifest.displayName} (${proxy.type})'
+                          : proxy.type,
                       onPressed: _handleSelectType,
                     ),
+                    if (system.isDesktop)
+                      FormRow(
+                        title: '管理 / 导入 UPP 自定义协议插件',
+                        titleStyle: TextStyle(color: context.colorScheme.primary),
+                        onPressed: () {
+                          unawaited(
+                            BaseNavigator.push<void>(
+                              context,
+                              const UppPluginsView(),
+                            ),
+                          );
+                        },
+                      ),
                     if (!easyTier) ...[
                       _buildTextItem(
                         title: appLocalizations.server,
@@ -735,9 +835,23 @@ class _EditCustomProxyViewState extends ConsumerState<EditCustomProxyView> {
                   items: [
                     for (final field in fields)
                       if (field.isCredential) _buildField(proxy, field),
+                    if (uppPlugin != null)
+                      for (final field in uppPlugin.manifest.fields)
+                        if (field.fieldType == 'secret')
+                          _buildSecretItem(
+                            title: field.label,
+                            key: field.key,
+                            value: proxy.definition[field.key]?.toString(),
+                            hintText: field.required
+                                ? appLocalizations.required
+                                : null,
+                          ),
                   ],
                 ),
-                _buildOptions(proxy),
+                if (uppPlugin != null)
+                  _buildUppSection(proxy, uppPlugin)
+                else
+                  _buildOptions(proxy),
                 generateSection(
                   title: appLocalizations.action,
                   items: [

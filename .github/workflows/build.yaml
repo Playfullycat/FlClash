@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - '**'
+    branches-ignore:
+      - 'upp-v1'
     tags:
       - 'v*'
   workflow_dispatch:

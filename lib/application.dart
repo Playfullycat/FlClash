@@ -70,6 +70,7 @@ class ApplicationState extends ConsumerState<Application> {
     super.initState();
     SystemNavigator.setFrameworkHandlesBack(true);
     WidgetsBinding.instance.addPostFrameCallback((timeStamp) async {
+      unawaited(UppPluginScanner.discoverAll());
       if (globalState.navigatorKey.currentContext != null) {
         await bootstrap.attach();
       } else {

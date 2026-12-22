@@ -12,6 +12,7 @@ import 'package:fl_clash/views/config/network.dart';
 import 'package:fl_clash/views/config/providers.dart';
 import 'package:fl_clash/views/config/scripts.dart';
 import 'package:fl_clash/views/config/tailscale.dart';
+import 'package:fl_clash/views/config/upp_plugins.dart';
 import 'package:fl_clash/views/profiles/custom/custom_proxies.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -53,6 +54,12 @@ class AdvancedConfigView extends ConsumerWidget {
       ),
     ];
     final customItems = [
+      if (system.isDesktop)
+        ListItem.open(
+          title: const Text('自定义协议插件 (UPP)'),
+          leading: const GlyphIcon(AppGlyphs.code),
+          widget: const UppPluginsView(),
+        ),
       ListItem.open(
         title: Text(appLocalizations.proxies),
         leading: const GlyphIcon(AppGlyphs.proxies),

@@ -535,7 +535,15 @@ extension CustomProxyExt on CustomProxy {
     'gost-relay' ||
     'naive' ||
     'trusttunnel' => const {'server', 'port'},
-    _ => const {},
+    _ => switch (UppSchemeCache.byType(type)) {
+      final upp? => {
+        'server',
+        'port',
+        for (final field in upp.manifest.fields)
+          if (field.required) field.key,
+      },
+      null => const {},
+    },
   };
 
   ({List<ProxyField> fields, List<ProxyField> account}) get _protocol =>
@@ -1171,6 +1179,16 @@ extension CustomProxyExt on CustomProxy {
   CustomProxy withType(String type) {
     if (type == this.type) {
       return this;
+    }
+    if (UppSchemeCache.byType(type) case final upp?) {
+      return copyWith(
+        definition: upp.manifest.buildDefaultDefinition(
+          name: name,
+          server: server,
+          port: port,
+        ),
+        emptyOptions: const {},
+      );
     }
     var next = withValue('type', type);
     final readers = [

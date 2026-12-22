@@ -14,6 +14,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'config/advanced.dart';
+import 'config/upp_plugins.dart';
 import 'developer.dart';
 import 'disclaimer.dart';
 import 'theme.dart';
@@ -64,6 +65,7 @@ class _ToolViewState extends ConsumerState<ToolsView> {
     return generateSection(
       title: context.appLocalizations.settings,
       items: [
+        if (system.isDesktop) const _UppPluginsItem(),
         const _LocaleItem(),
         const _ThemeItem(),
         if (system.isDesktop) const _HotkeyItem(),
@@ -259,6 +261,24 @@ class _DeveloperItem extends StatelessWidget {
       leading: const GlyphIcon(AppGlyphs.cpu),
       title: Text(context.appLocalizations.developerMode),
       widget: const DeveloperView(),
+    );
+  }
+}
+
+class _UppPluginsItem extends ConsumerWidget {
+  const _UppPluginsItem();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final plugins = ref.watch(uppPluginsProvider).value ?? const <UppPluginInfo>[];
+    final summary = plugins.isEmpty
+        ? '点击导入自定义协议插件 (.exe)'
+        : '已加载 ${plugins.length} 个: ${plugins.map((p) => p.manifest.displayName).join(', ')}';
+    return ListItem.open(
+      leading: const GlyphIcon(AppGlyphs.code),
+      title: const Text('自定义协议插件 (UPP)'),
+      subtitle: Text(summary, maxLines: 1, overflow: TextOverflow.ellipsis),
+      widget: const UppPluginsView(),
     );
   }
 }
