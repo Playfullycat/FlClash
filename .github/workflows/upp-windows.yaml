@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  FLUTTER_VERSION: '3.50.2'
+  FLUTTER_VERSION: '3.50.3'
   CA_BUNDLE: cacert-2026-09-25.pem
   CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
 
@@ -39,11 +39,18 @@ jobs:
           curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
           echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
 
-      - name: Setup Rust cache (rust_api)
+      - name: Install NASM (BoringSSL x86_64)
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y > /dev/null
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - name: Setup Rust cache (native)
         uses: Swatinem/rust-cache@v2
         with:
-          key: upp-windows-rust-api
-          workspaces: plugins/rust_api/rust
+          key: upp-windows-native-v097
+          workspaces: plugins/native/rust
           cache-directories: .dart_tool/hooks_runner
 
       - name: Setup Flutter
@@ -59,7 +66,7 @@ jobs:
           $content = Get-Content -Raw pubspec.yaml
           $updated = [regex]::Replace($content, '(?ms)(setup:\r?\n\s+build_assets:\s+)true', '${1}false')
           [System.IO.File]::WriteAllText((Resolve-Path pubspec.yaml).Path, $updated, [System.Text.UTF8Encoding]::new($false))
-          Select-String -Path pubspec.yaml -Pattern "setup:|build_assets:|rust_api:" -Context 0,1
+          Select-String -Path pubspec.yaml -Pattern "setup:|build_assets:|native:" -Context 0,1
 
       - name: Install dependencies
         run: flutter pub get

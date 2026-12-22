@@ -197,11 +197,8 @@ class _UppPluginsViewState extends ConsumerState<UppPluginsView> {
           onPressed: _busy ? null : _handleRefresh,
         ),
       ],
-      body: ListView(
-        padding: context.listInsets.page().copyWith(
-          top: context.sectionsTopPadding,
-          bottom: 20 + context.bottomInset,
-        ),
+      body: SectionsView(
+        bottom: 20,
         children: [
           generateSection(
             title: '插件管理',

@@ -651,7 +651,7 @@ class _EditCustomProxyViewState extends ConsumerState<EditCustomProxyView> {
           key: 'network-name',
           value: definition['network-name']?.toString(),
           maxLength: TextInputLimits.name,
-          hintText: appLocalizations.networkName,
+          hintText: _requiredHint(proxy, 'network-name'),
         ),
         _buildSecretItem(
           title: appLocalizations.networkSecret,
@@ -663,6 +663,7 @@ class _EditCustomProxyViewState extends ConsumerState<EditCustomProxyView> {
           title: appLocalizations.peers,
           path: const ['peers'],
           itemMaxLength: TextInputLimits.uri,
+          emptyText: _requiredHint(proxy, 'peers'),
         ),
         _buildTextItem(
           title: appLocalizations.virtualIpv4,
@@ -764,14 +765,12 @@ class _EditCustomProxyViewState extends ConsumerState<EditCustomProxyView> {
       confirmationAction: customSaveAction(context, onPressed: _handleSave),
       body: CustomScrollView(
         slivers: [
-          SliverCustomIssuesBanner(issues: issues),
-          SliverPadding(
-            padding: context.listInsets.page().copyWith(
-              bottom: 20 + context.bottomInset,
-            ),
-            sliver: SliverList.list(
-              children: [
-                generateSection(
+          SliverSections(
+            banner: CustomIssuesBanner(issues: issues),
+            bottom: 20,
+            slivers: [
+              SliverToBoxAdapter(
+                child: generateSection(
                   title: appLocalizations.basicInfo,
                   items: [
                     _buildTextItem(
@@ -829,42 +828,48 @@ class _EditCustomProxyViewState extends ConsumerState<EditCustomProxyView> {
                     ),
                   ],
                 ),
-                if (easyTier) _buildEasyTierSection(proxy),
-                generateSection(
-                  title: appLocalizations.authentication,
-                  items: [
-                    for (final field in fields)
-                      if (field.isCredential) _buildField(proxy, field),
-                    if (uppPlugin != null)
-                      for (final field in uppPlugin.manifest.fields)
-                        if (field.fieldType == 'secret')
-                          _buildSecretItem(
-                            title: field.label,
-                            key: field.key,
-                            value: proxy.definition[field.key]?.toString(),
-                            hintText: field.required
-                                ? appLocalizations.required
-                                : null,
+              ),
+              SliverList.list(
+                children: [
+                  if (easyTier) _buildEasyTierSection(proxy),
+                  generateSection(
+                    title: appLocalizations.authentication,
+                    items: [
+                      for (final field in fields)
+                        if (field.isCredential) _buildField(proxy, field),
+                      if (uppPlugin != null)
+                        for (final field in uppPlugin.manifest.fields)
+                          if (field.fieldType == 'secret')
+                            _buildSecretItem(
+                              title: field.label,
+                              key: field.key,
+                              value: proxy.definition[field.key]?.toString(),
+                              hintText: field.required
+                                  ? appLocalizations.required
+                                  : null,
+                            ),
+                    ],
+                  ),
+                  if (uppPlugin != null)
+                    _buildUppSection(proxy, uppPlugin)
+                  else
+                    _buildOptions(proxy),
+                  generateSection(
+                    title: appLocalizations.action,
+                    items: [
+                      if (!_isNew)
+                        FormRow(
+                          title: appLocalizations.delete,
+                          titleStyle: TextStyle(
+                            color: context.colorScheme.error,
                           ),
-                  ],
-                ),
-                if (uppPlugin != null)
-                  _buildUppSection(proxy, uppPlugin)
-                else
-                  _buildOptions(proxy),
-                generateSection(
-                  title: appLocalizations.action,
-                  items: [
-                    if (!_isNew)
-                      FormRow(
-                        title: appLocalizations.delete,
-                        titleStyle: TextStyle(color: context.colorScheme.error),
-                        onPressed: _handleDelete,
-                      ),
-                  ],
-                ),
-              ],
-            ),
+                          onPressed: _handleDelete,
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ],
           ),
         ],
       ),
