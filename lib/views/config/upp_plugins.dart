@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:fl_clash/common/common.dart';
+import 'package:fl_clash/core/api/channels/upp_android_channel.dart';
 import 'package:fl_clash/features/form/form.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/providers.dart';
@@ -77,6 +78,65 @@ class _UppPluginsViewState extends ConsumerState<UppPluginsView> {
         setState(() => _busy = false);
       }
     }
+  }
+
+  Future<void> _handleRestartCore() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await ref
+          .read(setupActionProvider.notifier)
+          .restartCore()
+          .catchError((Object _) => false);
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  Widget _buildAndroidBridgeSection() {
+    return ValueListenableBuilder<UppAndroidBridgeStatus>(
+      valueListenable: uppAndroidBridgeStatus,
+      builder: (context, status, _) {
+        final title = switch (status.phase) {
+          'connected' => 'UPP 桥接守护: 已接管核心 (端口 ${status.daemonPort})',
+          'connecting' => 'UPP 桥接守护: 正在连接...',
+          _ => 'UPP 桥接守护: 已回退直连核心',
+        };
+        final details = <String>[
+          if (status.daemonPlugins.isNotEmpty)
+            '桥接已加载协议: ${status.daemonPlugins.join(', ')}'
+          else if (status.phase == 'connected')
+            '桥接已加载协议: (无)',
+          if (status.lastError != null && status.lastError!.isNotEmpty)
+            '原因: ${status.lastError}',
+          if (status.stderrTail.isNotEmpty)
+            '日志: ${status.stderrTail.reversed.take(3).toList().reversed.join('\n')}',
+        ];
+        final subtitleText = details.isEmpty ? '等待核心会话连接...' : details.join('\n');
+        return generateSection(
+          title: 'Android UPP 桥接状态',
+          items: [
+            ListItem(
+              leading: const GlyphIcon(AppGlyphs.info),
+              title: Text(title),
+              subtitle: Text(
+                subtitleText,
+                maxLines: 6,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: TonalButton(
+                size: TonalButtonSize.compact,
+                glyph: AppGlyphs.refresh,
+                label: '重启核心',
+                onPressed: _busy ? null : _handleRestartCore,
+              ),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   Future<void> _handleOpenPluginsDir() async {
@@ -201,6 +261,7 @@ class _UppPluginsViewState extends ConsumerState<UppPluginsView> {
       body: SectionsView(
         bottom: 20,
         children: [
+          if (system.isAndroid) _buildAndroidBridgeSection(),
           generateSection(
             title: '插件管理',
             items: [

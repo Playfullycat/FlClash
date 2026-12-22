@@ -9,6 +9,7 @@ import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/core/api/channels/ffi_channel.dart';
 import 'package:fl_clash/core/api/frame_channel.dart';
 import 'package:fl_clash/enum/enum.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
 const _concordIpcLabel = 'concord-ipc/1';
@@ -17,7 +18,55 @@ const _roleResponder = 2;
 const _nonceLen = 16;
 const _proofLen = 32;
 const _maxFrameLen = 256 * 1024 * 1024;
-const _handshakeTimeout = Duration(seconds: 5);
+const _handshakeTimeout = Duration(seconds: 3);
+const _readyTimeout = Duration(seconds: 7);
+const _maxStderrTailLines = 10;
+
+/// Live diagnostic snapshot for the Android UPP daemon bridge.
+@immutable
+final class UppAndroidBridgeStatus {
+  /// One of `'idle'`, `'connecting'`, `'connected'`, or `'fallback'`.
+  final String phase;
+  final String? bridgePath;
+  final int? daemonPort;
+  final List<String> daemonPlugins;
+  final String? lastError;
+  final List<String> stderrTail;
+
+  const UppAndroidBridgeStatus({
+    this.phase = 'idle',
+    this.bridgePath,
+    this.daemonPort,
+    this.daemonPlugins = const [],
+    this.lastError,
+    this.stderrTail = const [],
+  });
+
+  UppAndroidBridgeStatus copyWith({
+    String? phase,
+    String? bridgePath,
+    bool clearBridgePath = false,
+    int? daemonPort,
+    bool clearDaemonPort = false,
+    List<String>? daemonPlugins,
+    String? lastError,
+    bool clearLastError = false,
+    List<String>? stderrTail,
+  }) {
+    return UppAndroidBridgeStatus(
+      phase: phase ?? this.phase,
+      bridgePath: clearBridgePath ? null : (bridgePath ?? this.bridgePath),
+      daemonPort: clearDaemonPort ? null : (daemonPort ?? this.daemonPort),
+      daemonPlugins: daemonPlugins ?? this.daemonPlugins,
+      lastError: clearLastError ? null : (lastError ?? this.lastError),
+      stderrTail: stderrTail ?? this.stderrTail,
+    );
+  }
+}
+
+/// Process-wide notifier surfaced inside Android `UppPluginsView` for live bridge diagnostics.
+final ValueNotifier<UppAndroidBridgeStatus> uppAndroidBridgeStatus =
+    ValueNotifier<UppAndroidBridgeStatus>(const UppAndroidBridgeStatus());
 
 /// Computes a byte-exact `concord-ipc/1` HMAC-SHA256 handshake proof matching `morph-upp/src/ipc.rs`.
 Uint8List computeConcordIpcProof(
@@ -201,18 +250,48 @@ final class _UppAndroidDaemon {
   Process? _process;
   int? _port;
   String? _tokenHex;
-  Future<({int port, String tokenHex})>? _starting;
+  List<String> _plugins = const [];
+  final List<String> _stderrLines = [];
+  Future<({int port, String tokenHex, List<String> plugins, bool reused})>?
+  _starting;
 
   _UppAndroidDaemon(this.bridgePath);
 
   static _UppAndroidDaemon forPath(String path) {
     if (_instance == null || _instance!.bridgePath != path) {
+      _instance?.invalidateIfDeadOrReset();
       _instance = _UppAndroidDaemon(path);
     }
     return _instance!;
   }
 
-  Future<({int port, String tokenHex})> ensureRunning({
+  void _appendStderr(String line) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) return;
+    _stderrLines.add(trimmed);
+    if (_stderrLines.length > _maxStderrTailLines) {
+      _stderrLines.removeRange(0, _stderrLines.length - _maxStderrTailLines);
+    }
+    uppAndroidBridgeStatus.value = uppAndroidBridgeStatus.value.copyWith(
+      stderrTail: List.unmodifiable(_stderrLines),
+    );
+  }
+
+  /// Drops any cached daemon handle and kills the stale process so the next connect respawns cleanly.
+  void invalidateIfDeadOrReset() {
+    final proc = _process;
+    _process = null;
+    _port = null;
+    _tokenHex = null;
+    _plugins = const [];
+    _starting = null;
+    try {
+      proc?.kill(ProcessSignal.sigkill);
+    } catch (_) {}
+  }
+
+  Future<({int port, String tokenHex, List<String> plugins, bool reused})>
+  ensureRunning({
     List<String> apkPaths = const [],
     List<String> pluginPaths = const [],
     String? tempDir,
@@ -220,7 +299,12 @@ final class _UppAndroidDaemon {
     final port = _port;
     final token = _tokenHex;
     if (_process != null && port != null && token != null) {
-      return Future.value((port: port, tokenHex: token));
+      return Future.value((
+        port: port,
+        tokenHex: token,
+        plugins: _plugins,
+        reused: true,
+      ));
     }
     return _starting ??= _start(
       apkPaths: apkPaths,
@@ -229,12 +313,14 @@ final class _UppAndroidDaemon {
     ).whenComplete(() => _starting = null);
   }
 
-  Future<({int port, String tokenHex})> _start({
+  Future<({int port, String tokenHex, List<String> plugins, bool reused})>
+  _start({
     List<String> apkPaths = const [],
     List<String> pluginPaths = const [],
     String? tempDir,
   }) async {
     final tokenHex = _generateTokenHex();
+    _stderrLines.clear();
     final proc = await Process.start(
       bridgePath,
       ['--android-daemon', '$pid'],
@@ -243,18 +329,26 @@ final class _UppAndroidDaemon {
         if (pluginPaths.isNotEmpty) 'UPP_PLUGIN_BINS': pluginPaths.join(':'),
         if (apkPaths.isNotEmpty) 'UPP_ANDROID_APK_PATHS': apkPaths.join(':'),
         if (tempDir != null && tempDir.isNotEmpty) 'TMPDIR': tempDir,
+        'RUST_LOG': 'morph_upp=info,warn',
       },
     );
     unawaited(
-      proc.stderr.transform(utf8.decoder).forEach((chunk) {
-        final text = chunk.trim();
-        if (text.isNotEmpty) {
-          commonPrint.log('UPP Android daemon: $text', logLevel: LogLevel.warning);
-        }
-      }),
+      proc.stderr
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .forEach((line) {
+            final text = line.trim();
+            if (text.isNotEmpty) {
+              _appendStderr(text);
+              commonPrint.log(
+                'UPP Android daemon: $text',
+                logLevel: LogLevel.warning,
+              );
+            }
+          }),
     );
 
-    final readyCompleter = Completer<int>();
+    final readyCompleter = Completer<({int port, List<String> plugins})>();
     final stdoutSub = proc.stdout
         .transform(utf8.decoder)
         .transform(const LineSplitter())
@@ -265,8 +359,14 @@ final class _UppAndroidDaemon {
               final dynamic decoded = jsonDecode(line);
               if (decoded is Map && decoded['status'] == 'ready') {
                 final port = decoded['port'];
+                final rawPlugins = decoded['plugins'];
+                final plugins = <String>[
+                  if (rawPlugins is List)
+                    for (final item in rawPlugins)
+                      if (item is String && item.trim().isNotEmpty) item.trim(),
+                ];
                 if (port is int && port > 0) {
-                  readyCompleter.complete(port);
+                  readyCompleter.complete((port: port, plugins: plugins));
                 }
               }
             } catch (_) {}
@@ -280,20 +380,24 @@ final class _UppAndroidDaemon {
           },
         );
 
+    // Keep proc.stdin open after flushing the token so the daemon exits cleanly on parent EOF.
     proc.stdin.writeln(tokenHex);
     await proc.stdin.flush();
 
     try {
-      final port = await readyCompleter.future.timeout(const Duration(seconds: 6));
+      final ready = await readyCompleter.future.timeout(_readyTimeout);
       _process = proc;
-      _port = port;
+      _port = ready.port;
       _tokenHex = tokenHex;
+      _plugins = List.unmodifiable(ready.plugins);
       unawaited(
         proc.exitCode.then((code) {
           if (_process == proc) {
             _process = null;
             _port = null;
             _tokenHex = null;
+            _plugins = const [];
+            _appendStderr('daemon exited with code $code');
             commonPrint.log(
               'UPP Android daemon exited with code $code',
               logLevel: LogLevel.warning,
@@ -301,7 +405,12 @@ final class _UppAndroidDaemon {
           }
         }),
       );
-      return (port: port, tokenHex: tokenHex);
+      return (
+        port: ready.port,
+        tokenHex: tokenHex,
+        plugins: _plugins,
+        reused: false,
+      );
     } catch (_) {
       await stdoutSub.cancel();
       proc.kill(ProcessSignal.sigkill);
@@ -325,6 +434,7 @@ final class UppAndroidFrameChannel implements SessionFrameChannel {
   _ConcordFrameSocket? _hostSock;
   _ConcordFrameSocket? _origSock;
   bool _fallbackDirect = false;
+  bool _connecting = false;
   int _generation = 0;
   int? _activeGeneration;
   int _connectSerial = 0;
@@ -346,18 +456,27 @@ final class UppAndroidFrameChannel implements SessionFrameChannel {
 
   @override
   void connect() {
-    if (_activeGeneration != null) return;
+    if (_activeGeneration != null || _connecting) return;
+    _connecting = true;
     final serial = ++_connectSerial;
     unawaited(_connectBridge(serial));
   }
 
-  void _attachDirectFallback(int serial, [Object? reason]) {
+  void _attachDirectFallback(int serial, [Object? reason, String? bridgePath]) {
+    final reasonText = reason?.toString() ?? 'libupp_flclash_bridge.so not found';
     if (reason != null) {
       commonPrint.log(
         'UPP Android bridge unavailable, falling back to direct FfiFrameChannel: $reason',
         logLevel: LogLevel.warning,
       );
     }
+    uppAndroidBridgeStatus.value = uppAndroidBridgeStatus.value.copyWith(
+      phase: 'fallback',
+      bridgePath: bridgePath,
+      clearDaemonPort: true,
+      daemonPlugins: const [],
+      lastError: reasonText,
+    );
     if (_inner.generation == null) {
       _inner.connect();
     }
@@ -379,37 +498,87 @@ final class UppAndroidFrameChannel implements SessionFrameChannel {
   }
 
   Future<void> _connectBridge(int serial) async {
+    String? resolvedBridgePath;
     try {
+      uppAndroidBridgeStatus.value = uppAndroidBridgeStatus.value.copyWith(
+        phase: 'connecting',
+        clearLastError: true,
+      );
       final layout = await UppPluginScanner.ensureAndroidLayout();
       if (serial != _connectSerial) return;
       final bridgePath =
           _bridgePathOverride ??
           layout?.bridgePath ??
           UppPluginScanner.resolveAndroidBridgeBinaryPath();
+      resolvedBridgePath = bridgePath;
       if (bridgePath == null) {
-        _attachDirectFallback(serial);
+        _attachDirectFallback(serial, null, null);
         return;
       }
-      final info = await _UppAndroidDaemon.forPath(bridgePath).ensureRunning(
+      uppAndroidBridgeStatus.value = uppAndroidBridgeStatus.value.copyWith(
+        phase: 'connecting',
+        bridgePath: bridgePath,
+        clearLastError: true,
+      );
+      final daemon = _UppAndroidDaemon.forPath(bridgePath);
+      var info = await daemon.ensureRunning(
         apkPaths: layout?.apkPaths ?? const [],
         pluginPaths: layout?.pluginPaths ?? const [],
         tempDir: layout?.tempDir,
       );
       if (serial != _connectSerial) return;
-      final host = await _dialDaemonRole(
-        port: info.port,
-        tokenHex: info.tokenHex,
-        roleByte: 0x48, // 'H'
-      );
-      if (serial != _connectSerial) {
-        host.destroy();
-        return;
+      _ConcordFrameSocket host;
+      _ConcordFrameSocket orig;
+      try {
+        host = await _dialDaemonRole(
+          port: info.port,
+          tokenHex: info.tokenHex,
+          roleByte: 0x48, // 'H'
+        );
+        if (serial != _connectSerial) {
+          host.destroy();
+          return;
+        }
+        try {
+          orig = await _dialDaemonRole(
+            port: info.port,
+            tokenHex: info.tokenHex,
+            roleByte: 0x4F, // 'O'
+          );
+        } catch (_) {
+          host.destroy();
+          rethrow;
+        }
+      } catch (_) {
+        if (!info.reused || serial != _connectSerial) rethrow;
+        // Cached daemon died between sessions; invalidate and respawn once before falling back.
+        daemon.invalidateIfDeadOrReset();
+        info = await daemon.ensureRunning(
+          apkPaths: layout?.apkPaths ?? const [],
+          pluginPaths: layout?.pluginPaths ?? const [],
+          tempDir: layout?.tempDir,
+        );
+        if (serial != _connectSerial) return;
+        host = await _dialDaemonRole(
+          port: info.port,
+          tokenHex: info.tokenHex,
+          roleByte: 0x48, // 'H'
+        );
+        if (serial != _connectSerial) {
+          host.destroy();
+          return;
+        }
+        try {
+          orig = await _dialDaemonRole(
+            port: info.port,
+            tokenHex: info.tokenHex,
+            roleByte: 0x4F, // 'O'
+          );
+        } catch (_) {
+          host.destroy();
+          rethrow;
+        }
       }
-      final orig = await _dialDaemonRole(
-        port: info.port,
-        tokenHex: info.tokenHex,
-        roleByte: 0x4F, // 'O'
-      );
       if (serial != _connectSerial) {
         host.destroy();
         orig.destroy();
@@ -457,18 +626,30 @@ final class UppAndroidFrameChannel implements SessionFrameChannel {
         }
       });
       _activeGeneration = ++_generation;
+      uppAndroidBridgeStatus.value = uppAndroidBridgeStatus.value.copyWith(
+        phase: 'connected',
+        bridgePath: bridgePath,
+        daemonPort: info.port,
+        daemonPlugins: info.plugins,
+        clearLastError: true,
+      );
       if (!_events.isClosed) {
         _events.add(ChannelConnected(_activeGeneration!));
       }
     } catch (error) {
       if (serial != _connectSerial) return;
-      _attachDirectFallback(serial, error);
+      _attachDirectFallback(serial, error, resolvedBridgePath);
+    } finally {
+      if (serial == _connectSerial) {
+        _connecting = false;
+      }
     }
   }
 
   @override
   void disconnect([Object? error]) {
     _connectSerial++;
+    _connecting = false;
     final prevGen = _activeGeneration;
     _activeGeneration = null;
     _fallbackDirect = false;

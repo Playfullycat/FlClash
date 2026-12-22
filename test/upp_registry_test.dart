@@ -188,4 +188,45 @@ void main() {
         .bytes;
     expect(proof, Uint8List.fromList(expected));
   });
+
+  test('UppAndroidBridgeStatus tracks connected and fallback diagnostics', () {
+    const initial = UppAndroidBridgeStatus();
+    expect(initial.phase, 'idle');
+    expect(initial.daemonPort, isNull);
+    expect(initial.daemonPlugins, isEmpty);
+    expect(initial.lastError, isNull);
+    expect(initial.stderrTail, isEmpty);
+
+    final connected = initial.copyWith(
+      phase: 'connected',
+      bridgePath: '/data/app/lib/arm64/libupp_flclash_bridge.so',
+      daemonPort: 41234,
+      daemonPlugins: const ['morphstream'],
+      stderrTail: const ['INFO ready'],
+    );
+    expect(connected.phase, 'connected');
+    expect(connected.daemonPort, 41234);
+    expect(connected.daemonPlugins, const ['morphstream']);
+    expect(connected.stderrTail, const ['INFO ready']);
+
+    final fallback = connected.copyWith(
+      phase: 'fallback',
+      clearDaemonPort: true,
+      daemonPlugins: const [],
+      lastError: 'connection refused',
+    );
+    expect(fallback.phase, 'fallback');
+    expect(fallback.daemonPort, isNull);
+    expect(fallback.daemonPlugins, isEmpty);
+    expect(fallback.lastError, 'connection refused');
+    expect(fallback.stderrTail, const ['INFO ready']);
+
+    final cleared = fallback.copyWith(
+      phase: 'connected',
+      daemonPort: 41235,
+      clearLastError: true,
+    );
+    expect(cleared.lastError, isNull);
+    expect(cleared.daemonPort, 41235);
+  });
 }
