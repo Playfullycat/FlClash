@@ -175,7 +175,7 @@ jobs:
             [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
           }
 
-          $manifestOut = & (Join-Path $stage "plugins\morph-client.exe") --manifest
+          $manifestOut = (& (Join-Path $stage "plugins\morph-client.exe") --manifest) | Out-String
           if ($LASTEXITCODE -ne 0 -or ($manifestOut -notmatch "morphstream")) {
             throw "morph-client.exe --manifest smoke check failed: $manifestOut"
           }
@@ -192,19 +192,9 @@ jobs:
           overwrite: true
 
   macos:
-    name: macOS (${{ matrix.arch }})
+    name: macOS (arm64 & amd64)
     needs: meta
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            rust_target: aarch64-apple-darwin
-            xcode_arch: arm64
-          - arch: amd64
-            rust_target: x86_64-apple-darwin
-            xcode_arch: x86_64
     steps:
       - name: Checkout FlClash fork
         uses: actions/checkout@v4
@@ -219,62 +209,23 @@ jobs:
           path: _morphstream
           ssh-key: ${{ secrets.MORPHSTREAM_DEPLOY_KEY }}
 
-      - name: Add Rust target for macOS ${{ matrix.arch }}
-        run: rustup target add ${{ matrix.rust_target }}
+      - name: Add macOS Rust targets (arm64 & x86_64)
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Setup Rust cache (morphstream + native)
         uses: Swatinem/rust-cache@v2
         with:
-          key: upp-macos-${{ matrix.arch }}-${{ needs.meta.outputs.version }}
+          key: upp-macos-both-${{ needs.meta.outputs.version }}
           workspaces: |
             _morphstream
             plugins/native/rust
           cache-directories: .dart_tool/hooks_runner
 
-      - name: Build morph-client & upp-flclash-bridge (macOS ${{ matrix.arch }})
+      - name: Build morph-client & upp-flclash-bridge (macOS arm64 & x86_64)
         working-directory: _morphstream
-        run: cargo build --release --target ${{ matrix.rust_target }} -p morph-client -p morph-upp
-
-      - name: Download & verify official macOS core artifacts
-        shell: bash
-        env:
-          VER: ${{ needs.meta.outputs.version }}
-          UPSTREAM_TAG: ${{ needs.meta.outputs.upstream_tag }}
-          ARCH: ${{ matrix.arch }}
-          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
-          set -euo pipefail
-          dl="$RUNNER_TEMP/macos-dl"
-          orig="$RUNNER_TEMP/macos-orig"
-          mnt="/tmp/flclash_orig_${ARCH}"
-          mkdir -p "$dl" "$orig" "$mnt"
-
-          dmg="FlClash-${VER}-macos-${ARCH}.dmg"
-          sums="FlClash-${VER}-SHA256SUMS"
-          base="https://github.com/concord-net/FlClash/releases/download/${UPSTREAM_TAG}"
-          curl -fsSL --retry 3 -o "$dl/$dmg" "$base/$dmg"
-          curl -fsSL --retry 3 -o "$dl/$sums" "$base/$sums"
-
-          expected="$(grep " ${dmg}$" "$dl/$sums" | awk '{print $1}' | tr 'A-F' 'a-f')"
-          actual="$(shasum -a 256 "$dl/$dmg" | awk '{print $1}' | tr 'A-F' 'a-f')"
-          if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
-            echo "::error::SHA-256 mismatch for $dmg (expected=$expected actual=$actual)"
-            exit 1
-          fi
-
-          yes | hdiutil attach -nobrowse -readonly -noverify -mountpoint "$mnt" "$dl/$dmg" >/dev/null
-          app_path="$(find "$mnt" -maxdepth 2 -name '*.app' | head -n 1)"
-          cp -f "$app_path/Contents/MacOS/FlClashCore" "$orig/FlClashCore.orig"
-          cp -f "$app_path/Contents/MacOS/libconcord_tsnet.dylib" "$orig/libconcord_tsnet.dylib"
-          hdiutil detach "$mnt" -force || true
-
-          # Stage FlClashCore (upp-flclash-bridge) + untouched libconcord_tsnet.dylib for Xcode Stage Core phase
-          mkdir -p libclash/macos/upp
-          printf 'upp\n' > libclash/macos/current
-          cp -f "_morphstream/target/${RUST_TARGET}/release/upp-flclash-bridge" libclash/macos/upp/FlClashCore
-          cp -f "$orig/libconcord_tsnet.dylib" libclash/macos/upp/libconcord_tsnet.dylib
-          chmod 755 libclash/macos/upp/FlClashCore
-          printf '{"files":["FlClashCore","libconcord_tsnet.dylib"]}\n' > libclash/macos/upp/manifest.json
+          cargo build --release --target aarch64-apple-darwin -p morph-client -p morph-upp
+          cargo build --release --target x86_64-apple-darwin -p morph-client -p morph-upp
 
       - name: Setup Xcode
         run: |
@@ -296,7 +247,7 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - name: Skip Concord build hook
+      - name: Skip Concord build hook & install dependencies
         shell: bash
         run: |
           python3 -c '
@@ -306,52 +257,85 @@ jobs:
           s = re.sub(r"(?ms)(setup:\r?\n\s+build_assets:\s+)true", r"\g<1>false", s, count=1)
           p.write_text(s, encoding="utf-8")
           '
-
-      - name: Disable Impeller on Intel macOS
-        if: matrix.arch == 'amd64'
-        run: plutil -replace FLTEnableImpeller -bool NO macos/Runner/Info.plist
-
-      - name: Install dependencies & build macOS Release app
-        env:
-          FLUTTER_XCODE_ARCHS: ${{ matrix.xcode_arch }}
-          FLUTTER_MACOS_ARM64_ONLY: 'false'
-        run: |
           flutter pub get
-          flutter build macos --release
 
-      - name: Bundle UPP core, plugin, verify tsnet pin & create DMG
+      - name: Build & package macOS arm64 and amd64 DMGs
         shell: bash
         env:
           VER: ${{ needs.meta.outputs.version }}
-          ARCH: ${{ matrix.arch }}
-          RUST_TARGET: ${{ matrix.rust_target }}
-          XCODE_ARCH: ${{ matrix.xcode_arch }}
+          UPSTREAM_TAG: ${{ needs.meta.outputs.upstream_tag }}
         run: |
           set -euo pipefail
-          orig="$RUNNER_TEMP/macos-orig"
-          app_path="$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n 1)"
-          macos_dir="$app_path/Contents/MacOS"
+          dl="$RUNNER_TEMP/macos-dl"
+          mkdir -p "$dl" dist-upp
+          sums="FlClash-${VER}-SHA256SUMS"
+          base="https://github.com/concord-net/FlClash/releases/download/${UPSTREAM_TAG}"
+          curl -fsSL --retry 3 -o "$dl/$sums" "$base/$sums"
 
-          cp -f "$orig/FlClashCore.orig" "$macos_dir/FlClashCore.orig"
-          mkdir -p "$macos_dir/plugins"
-          cp -f "_morphstream/target/${RUST_TARGET}/release/morph-client" "$macos_dir/plugins/morph-client"
-          chmod 755 "$macos_dir/FlClashCore" "$macos_dir/FlClashCore.orig" "$macos_dir/plugins/morph-client"
+          build_macos_arch() {
+            local arch="$1"
+            local rust_target="$2"
+            local xcode_arch="$3"
+            local orig="$RUNNER_TEMP/macos-orig-${arch}"
+            local mnt="/tmp/flclash_orig_${arch}"
+            rm -rf "$orig" "$mnt" libclash/macos/upp
+            mkdir -p "$orig" "$mnt" libclash/macos/upp
 
-          # Ad-hoc sign executables and outer bundle WITHOUT --deep so libconcord_tsnet.dylib stays byte-identical!
-          codesign --force --sign - "$macos_dir/FlClashCore"
-          codesign --force --sign - "$macos_dir/FlClashCore.orig"
-          codesign --force --sign - "$macos_dir/plugins/morph-client"
-          codesign --force --sign - "$app_path"
-
-          # Verify architecture slices and tsnet SHA-256 pin inside FlClashCore.orig
-          for bin in "$macos_dir/FlClash" "$macos_dir/FlClashCore" "$macos_dir/FlClashCore.orig" "$macos_dir/plugins/morph-client"; do
-            got="$(lipo -archs "$bin" | xargs)"
-            if [ "$got" != "$XCODE_ARCH" ]; then
-              echo "::error::$bin arch mismatch: got '$got', expected '$XCODE_ARCH'"
+            local dmg="FlClash-${VER}-macos-${arch}.dmg"
+            curl -fsSL --retry 3 -o "$dl/$dmg" "$base/$dmg"
+            local expected actual
+            expected="$(grep " ${dmg}$" "$dl/$sums" | awk '{print $1}' | tr 'A-F' 'a-f')"
+            actual="$(shasum -a 256 "$dl/$dmg" | awk '{print $1}' | tr 'A-F' 'a-f')"
+            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+              echo "::error::SHA-256 mismatch for $dmg (expected=$expected actual=$actual)"
               exit 1
             fi
-          done
-          python3 - "$macos_dir/FlClashCore.orig" "$macos_dir/libconcord_tsnet.dylib" <<'PY'
+
+            hdiutil attach -nobrowse -readonly -noverify -mountpoint "$mnt" "$dl/$dmg" </dev/null >/dev/null
+            local orig_app
+            orig_app="$(find "$mnt" -maxdepth 2 -name '*.app' | head -n 1)"
+            cp -f "$orig_app/Contents/MacOS/FlClashCore" "$orig/FlClashCore.orig"
+            cp -f "$orig_app/Contents/MacOS/libconcord_tsnet.dylib" "$orig/libconcord_tsnet.dylib"
+            hdiutil detach "$mnt" -force || true
+
+            printf 'upp\n' > libclash/macos/current
+            cp -f "_morphstream/target/${rust_target}/release/upp-flclash-bridge" libclash/macos/upp/FlClashCore
+            cp -f "$orig/libconcord_tsnet.dylib" libclash/macos/upp/libconcord_tsnet.dylib
+            chmod 755 libclash/macos/upp/FlClashCore
+            printf '{"files":["FlClashCore","libconcord_tsnet.dylib"]}\n' > libclash/macos/upp/manifest.json
+
+            git checkout -- macos/Runner/Info.plist
+            if [ "$arch" = "amd64" ]; then
+              plutil -replace FLTEnableImpeller -bool NO macos/Runner/Info.plist
+            fi
+
+            rm -rf build/macos/Build/Products/Release
+            FLUTTER_XCODE_ARCHS="$xcode_arch" FLUTTER_MACOS_ARM64_ONLY=false flutter build macos --release
+
+            local app_path macos_dir
+            app_path="$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n 1)"
+            macos_dir="$app_path/Contents/MacOS"
+            cp -f "$orig/FlClashCore.orig" "$macos_dir/FlClashCore.orig"
+            mkdir -p "$macos_dir/plugins"
+            cp -f "_morphstream/target/${rust_target}/release/morph-client" "$macos_dir/plugins/morph-client"
+            chmod 755 "$macos_dir/FlClashCore" "$macos_dir/FlClashCore.orig" "$macos_dir/plugins/morph-client"
+
+            # Ad-hoc sign executables and outer bundle WITHOUT --deep so libconcord_tsnet.dylib stays byte-identical!
+            codesign --force --sign - "$macos_dir/FlClashCore"
+            codesign --force --sign - "$macos_dir/FlClashCore.orig"
+            codesign --force --sign - "$macos_dir/plugins/morph-client"
+            codesign --force --sign - "$app_path"
+
+            for bin in "$macos_dir/FlClash" "$macos_dir/FlClashCore" "$macos_dir/FlClashCore.orig" "$macos_dir/plugins/morph-client"; do
+              local got
+              got="$(lipo -archs "$bin" | xargs)"
+              if [ "$got" != "$xcode_arch" ]; then
+                echo "::error::$bin arch mismatch: got '$got', expected '$xcode_arch'"
+                exit 1
+              fi
+            done
+
+            python3 - "$macos_dir/FlClashCore.orig" "$macos_dir/libconcord_tsnet.dylib" <<'PY'
           import hashlib, pathlib, sys
           core = pathlib.Path(sys.argv[1]).read_bytes()
           lib = pathlib.Path(sys.argv[2]).read_bytes()
@@ -361,23 +345,28 @@ jobs:
           print(f"Verified tsnet pin OK: {digest.decode()}")
           PY
 
-          if [ "$ARCH" = "arm64" ]; then
-            "$macos_dir/plugins/morph-client" --manifest | grep -q '"morphstream"'
-            echo "macOS arm64 morph-client --manifest smoke check OK"
-          fi
+            if [ "$arch" = "arm64" ]; then
+              "$macos_dir/plugins/morph-client" --manifest | grep -q '"morphstream"'
+              echo "macOS arm64 morph-client --manifest smoke check OK"
+            fi
 
-          stage_dmg="$RUNNER_TEMP/dmg-stage-${ARCH}"
-          rm -rf "$stage_dmg"
-          mkdir -p "$stage_dmg" dist-upp
-          cp -RH "$app_path" "$stage_dmg/"
-          ln -s /Applications "$stage_dmg/Applications"
-          hdiutil create -volname "FlClash UPP" -srcfolder "$stage_dmg" -ov -format UDZO \
-            "dist-upp/FlClash-UPP-${VER}-macos-${ARCH}.dmg"
+            local stage_dmg="$RUNNER_TEMP/dmg-stage-${arch}"
+            rm -rf "$stage_dmg"
+            mkdir -p "$stage_dmg"
+            cp -RH "$app_path" "$stage_dmg/"
+            ln -s /Applications "$stage_dmg/Applications"
+            hdiutil create -volname "FlClash UPP" -srcfolder "$stage_dmg" -ov -format UDZO \
+              "dist-upp/FlClash-UPP-${VER}-macos-${arch}.dmg"
+            ls -lh "dist-upp/FlClash-UPP-${VER}-macos-${arch}.dmg"
+          }
 
-      - name: Upload macOS artifact
+          build_macos_arch arm64 aarch64-apple-darwin arm64
+          build_macos_arch amd64 x86_64-apple-darwin x86_64
+
+      - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: FlClash-UPP-macos-${{ matrix.arch }}
+          name: FlClash-UPP-macos
           path: dist-upp/*.dmg
           overwrite: true
 
@@ -496,13 +485,16 @@ jobs:
           cache: true
 
       - name: Configure optional Android Release signing
-        if: env.KEYSTORE_BASE64 != ''
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE }}
           SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           SIGNING_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "No KEYSTORE secret configured; using Gradle debug/.dev signing."
+            exit 0
+          fi
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
           chmod 600 android/app/keystore.jks
           {
