@@ -2,21 +2,33 @@ name: UPP Multi-Platform Build
 
 on:
   push:
-    branches:
-      - upp-v1
     tags:
       - 'v*-upp*'
   workflow_dispatch:
     inputs:
+      platforms:
+        description: 'Which platform(s) to build'
+        required: false
+        type: choice
+        options:
+          - android
+          - all
+          - windows
+          - macos
+        default: android
       upstream_tag:
         description: 'Upstream concord-net/FlClash tag (empty = auto from pubspec.yaml)'
         required: false
         default: ''
       publish_release:
-        description: 'Publish GitHub Release with Windows, macOS, and Android packages'
+        description: 'Publish GitHub Release with built packages'
         required: false
         type: boolean
         default: false
+      release_tag:
+        description: 'Explicit release tag when publishing (e.g. v0.9.7-upp.3)'
+        required: false
+        default: ''
       macos_runner:
         description: 'macOS hosted runner label (default: macos-26-intel)'
         required: false
@@ -69,6 +81,7 @@ jobs:
   windows:
     name: Windows (amd64)
     needs: meta
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'windows'
     runs-on: windows-2022
     steps:
       - name: Enable git long paths
@@ -198,6 +211,7 @@ jobs:
   macos:
     name: macOS (arm64 & amd64)
     needs: meta
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'macos'
     runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     steps:
       - name: Checkout FlClash fork
@@ -380,6 +394,7 @@ jobs:
   android:
     name: Android (arm64-v8a & x86_64)
     needs: meta
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'android'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout FlClash fork
@@ -497,13 +512,20 @@ jobs:
           SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           SIGNING_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          IS_RELEASE_PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true }}
         run: |
+          set -euo pipefail
           if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "No KEYSTORE secret configured; using Gradle debug/.dev signing."
+            if [ "$IS_RELEASE_PUBLISH" = "true" ]; then
+              echo "::error::KEYSTORE secret is required for Android release builds (avoid ephemeral Android Debug post-2050 certs)."
+              exit 1
+            fi
+            echo "No KEYSTORE secret configured; using Gradle debug signing for non-release build."
             exit 0
           fi
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
           chmod 600 android/app/keystore.jks
+          keytool -list -v -keystore android/app/keystore.jks -storepass "$SIGNING_STORE_PASSWORD" | head -n 25
           {
             printf 'keyAlias=%s\n' "$SIGNING_KEY_ALIAS"
             printf 'storePassword=%s\n' "$SIGNING_STORE_PASSWORD"
@@ -540,9 +562,14 @@ jobs:
         shell: bash
         env:
           VER: ${{ needs.meta.outputs.version }}
+          IS_RELEASE_PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true }}
         run: |
           set -euo pipefail
           mkdir -p dist-upp
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          apksigner_bin="$build_tools/apksigner"
+          aapt2_bin="$build_tools/aapt2"
+          echo "Using build-tools: $build_tools"
           check_apk() {
             local abi="$1"
             local src="build/app/outputs/flutter-apk/app-${abi}-release.apk"
@@ -553,6 +580,28 @@ jobs:
                 exit 1
               }
             done
+            echo "=== aapt2 dump badging ($abi) ==="
+            "$aapt2_bin" dump badging "$src" | head -n 5
+            echo "=== apksigner verify ($abi) ==="
+            local verify_out
+            verify_out="$("$apksigner_bin" verify --verbose --print-certs "$src" 2>&1)"
+            printf '%s\n' "$verify_out"
+            printf '%s\n' "$verify_out" | grep -q "Verified using v1 scheme (JAR signing): true" || {
+              echo "::error::APK $src missing v1 JAR signature"
+              exit 1
+            }
+            printf '%s\n' "$verify_out" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || {
+              echo "::error::APK $src missing v2 signature"
+              exit 1
+            }
+            printf '%s\n' "$verify_out" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" || {
+              echo "::error::APK $src missing v3 signature"
+              exit 1
+            }
+            if [ "$IS_RELEASE_PUBLISH" = "true" ] && printf '%s\n' "$verify_out" | grep -q "CN=Android Debug"; then
+              echo "::error::Release APK $src must not be signed with CN=Android Debug"
+              exit 1
+            fi
             cp -f "$src" "$dst"
             ls -lh "$dst"
           }
@@ -569,11 +618,17 @@ jobs:
   release:
     name: Assemble Checksums & Publish Release
     needs: [meta, windows, macos, android]
+    if: >-
+      always() &&
+      needs.meta.result == 'success' &&
+      (needs.windows.result == 'success' || needs.windows.result == 'skipped') &&
+      (needs.macos.result == 'success' || needs.macos.result == 'skipped') &&
+      (needs.android.result == 'success' || needs.android.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all 3-platform artifacts
+      - name: Download built artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: FlClash-UPP-*
@@ -590,7 +645,7 @@ jobs:
           sha256sum FlClash-UPP-* > "FlClash-UPP-${VER}-SHA256SUMS.txt"
           cat "FlClash-UPP-${VER}-SHA256SUMS.txt"
 
-      - name: Upload combined 3-platform bundle artifact
+      - name: Upload combined bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: FlClash-UPP-All-Platforms
@@ -601,15 +656,13 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-upp', needs.meta.outputs.version) }}
-          name: FlClash UPP ${{ needs.meta.outputs.version }} (Windows / macOS / Android)
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-upp', needs.meta.outputs.version)) }}
+          name: ${{ inputs.platforms == 'android' && format('FlClash UPP {0} (Android)', needs.meta.outputs.version) || format('FlClash UPP {0} (Windows / macOS / Android)', needs.meta.outputs.version) }}
           body: |
-            Automated 3-platform **FlClash UPP v1 + MorphStream v2.0** build based on upstream `concord-net/FlClash` `${{ needs.meta.outputs.upstream_tag }}`.
+            Automated **FlClash UPP v1 + MorphStream v2.0** build based on upstream `concord-net/FlClash` `${{ needs.meta.outputs.upstream_tag }}`.
 
             ### Included Packages
-            - **Windows (amd64)**: `FlClash-UPP-${{ needs.meta.outputs.version }}-windows-amd64-portable.zip` (extract and run `FlClash.exe`)
-            - **macOS (Apple Silicon / Intel)**: `FlClash-UPP-${{ needs.meta.outputs.version }}-macos-arm64.dmg` & `FlClash-UPP-${{ needs.meta.outputs.version }}-macos-amd64.dmg`
-            - **Android (arm64-v8a / x86_64)**: `FlClash-UPP-${{ needs.meta.outputs.version }}-android-arm64-v8a.apk` & `FlClash-UPP-${{ needs.meta.outputs.version }}-android-x86_64.apk`
-            - **Checksums**: `FlClash-UPP-${{ needs.meta.outputs.version }}-SHA256SUMS.txt`
+            Check `FlClash-UPP-${{ needs.meta.outputs.version }}-SHA256SUMS.txt` and attached assets below.
+            - **Android** (`com.follow.clash.upp`, `targetSdk 35`, V1+V2+V3 signed with persistent `UTCTime` certificate, side-by-side installable alongside official FlClash).
           files: release-assets/*
           overwrite_files: true
